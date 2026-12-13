@@ -935,7 +935,7 @@ dependencies = [
 
 [[package]]
 name = "mylianpc-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "chrono",
  "serde",
@@ -946,7 +946,7 @@ dependencies = [
 
 [[package]]
 name = "mylianpc-hardware"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "cbc",
@@ -961,7 +961,7 @@ dependencies = [
 
 [[package]]
 name = "mylianpc-lcd"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "ab_glyph",
  "chrono",
@@ -975,7 +975,7 @@ dependencies = [
 
 [[package]]
 name = "mylianpc-probe"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -987,12 +987,13 @@ dependencies = [
 
 [[package]]
 name = "mylianpc-service"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "base64",
  "chrono",
  "image",
+ "libc",
  "mylianpc-core",
  "mylianpc-hardware",
  "mylianpc-lcd",
@@ -1005,7 +1006,7 @@ dependencies = [
 
 [[package]]
 name = "mylianpc-ui"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "base64",

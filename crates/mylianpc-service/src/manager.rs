@@ -31,6 +31,11 @@ use crate::adapters::{
     FANS_TARGET, FUSION2_DEVICE_ID, HYDROSHIFT_DEVICE_ID, PUMP_TARGET,
 };
 use crate::paths::ServicePaths;
+use crate::sleep::SleepDetector;
+
+/// How long to let USB and the controllers' firmware settle after a resume
+/// before re-initialising them.
+const RESUME_SETTLE: Duration = Duration::from_secs(3);
 
 #[derive(Clone, Debug, Serialize)]
 pub struct ServiceStatus {
@@ -73,6 +78,8 @@ pub struct DeviceManager {
     was_fusion_connected: bool,
     was_cooler_connected: bool,
     was_ram_connected: bool,
+    sleep: SleepDetector,
+    resume_due: Option<Instant>,
     logs: Vec<String>,
 }
 
@@ -124,6 +131,8 @@ impl DeviceManager {
             was_fusion_connected: false,
             was_cooler_connected: false,
             was_ram_connected: false,
+            sleep: SleepDetector::new(),
+            resume_due: None,
             logs: Vec::new(),
         })
     }
@@ -288,12 +297,48 @@ impl DeviceManager {
 
     /// Cheap high-frequency work: LED animation frames and the LCD.
     pub fn tick_fast(&mut self) {
+        if self.tick_resume() {
+            return;
+        }
         self.cooler.service_pending_fan();
         self.fusion.render_animations();
         self.tick_lcd();
         if self.last_network_sample.elapsed() >= Duration::from_secs(1) {
             self.network_snapshot = self.network.sample();
             self.last_network_sample = Instant::now();
+        }
+    }
+
+    /// Re-initialises every device after the system wakes from sleep. The
+    /// controllers lose power while suspended and come back with their firmware
+    /// defaults: the cooler shows its built-in coolant-temperature screen under
+    /// our frames, and the ring, radiator fans, ARGB headers and DIMMs show the
+    /// default lighting. The open handles often survive the resume, so the
+    /// normal reconnect path never notices.
+    ///
+    /// Returns `true` while a re-initialisation is pending, so the fast loop
+    /// does not draw on the panel before it has been cleared.
+    fn tick_resume(&mut self) -> bool {
+        if let Some(slept) = self.sleep.poll() {
+            self.log(format!(
+                "System resumed after {} s asleep: re-initialising devices",
+                slept.as_secs()
+            ));
+            self.resume_due = Some(Instant::now() + RESUME_SETTLE);
+        }
+        match self.resume_due {
+            Some(due) if Instant::now() >= due => {
+                self.resume_due = None;
+                // Drops every handle, re-opens and re-initialises each device
+                // (the cooler's init stops its clock widget and clears both
+                // LCD layers), then re-applies the active profile's lighting.
+                self.rescan();
+                self.fan_controllers.clear();
+                self.lcd_version = self.lcd_version.wrapping_add(1);
+                false
+            }
+            Some(_) => true,
+            None => false,
         }
     }
 

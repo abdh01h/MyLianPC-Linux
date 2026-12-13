@@ -4,5 +4,6 @@ pub mod adapters;
 pub mod manager;
 pub mod paths;
 pub mod server;
+pub mod sleep;
 
 pub const SERVICE_NAME: &str = "mylianpc";

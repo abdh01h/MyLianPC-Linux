@@ -110,6 +110,13 @@ device nodes.
   recovers a module that slipped back into the abnormal firmware mode. This makes "Re-apply"
   fix stale RAM colours immediately instead of waiting for the 30 s health check. A module whose
   info block cannot be read is left untouched and retried.
+- **Suspend/resume:** the controllers lose power in sleep and come back on firmware defaults (the
+  cooler's built-in coolant-temperature screen draws over our frames; ring, radiator fans, ARGB
+  headers and DIMMs show default lighting), but the open handles survive the resume, so the
+  reconnect path never fired. `sleep.rs` detects a resume from the `CLOCK_BOOTTIME` −
+  `CLOCK_MONOTONIC` gap; `DeviceManager::tick_resume` (fast loop) waits 3 s, then `rescan()`s
+  every device (the cooler re-runs `initialize`) and re-applies the active profile. Not yet
+  confirmed on hardware.
 - LCD edits use `lcd-preview-draft` so the preview follows unsaved form values; brightness and
   rotation are applied to the preview only, `Save and push` reports real panel acknowledgements.
   Draft settings and media names are sanitised server-side. The separate "push saved layout"
