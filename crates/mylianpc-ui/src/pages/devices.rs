@@ -1,62 +1,80 @@
 //! Adapter status, capabilities and recovery actions.
 
+use std::rc::Rc;
+
 use gtk4 as gtk;
 use gtk::prelude::*;
-use gtk::{Box as GtkBox, FlowBox, Label, Orientation};
+use gtk::{Box as GtkBox, Orientation};
+
+use mylianpc_core::device::DeviceStatus;
 
 use crate::client;
-use crate::ui_kit::{self, card, label, page, pill, pill_for_state, secondary_button};
-use crate::widgets::{message_label, show_result};
+use crate::ui_kit::{self, label, page_with_actions, Tone, WrapBox};
+
+fn device_icon(id: &str) -> &'static str {
+    match id {
+        "lianli-hydroshift2" => "mylianpc-cooling-symbolic",
+        "gigabyte-fusion2" => "mylianpc-lighting-symbolic",
+        "corsair-dram" => "mylianpc-memory-symbolic",
+        "sensors" => "mylianpc-dashboard-symbolic",
+        _ => "mylianpc-devices-symbolic",
+    }
+}
 
 pub fn build() -> gtk::Widget {
-    let (scroller, content) = page(
+    let (scroller, content, header_actions) = page_with_actions(
         "Devices",
         "Everything MyLianPC owns, with the capabilities each adapter really supports.",
     );
 
-    let toolbar = ui_kit::toolbar();
-    let refresh = secondary_button("Refresh");
-    let rescan = secondary_button("Rescan hardware");
-    let reapply = secondary_button("Re-apply profile");
-    toolbar.insert(&refresh, -1);
-    toolbar.insert(&rescan, -1);
-    toolbar.insert(&reapply, -1);
-    content.append(&toolbar);
-    let message = message_label();
-    content.append(&message);
+    let rescan =
+        ui_kit::icon_label_button("mylianpc-refresh-symbolic", "Rescan hardware", "btn-secondary");
+    rescan.set_tooltip_text(Some("Look for devices again and reconnect any that dropped"));
+    let reapply = ui_kit::secondary_button("Re-apply profile");
+    reapply.set_tooltip_text(Some("Send the active profile to every device again"));
+    header_actions.append(&rescan);
+    header_actions.append(&reapply);
 
-    let list = GtkBox::new(Orientation::Vertical, 14);
+    let list = GtkBox::new(Orientation::Vertical, ui_kit::SECTION_GAP);
     content.append(&list);
-    populate(&list, &message);
+    let list = Rc::new(list);
 
+    let populate: Rc<dyn Fn()> = {
+        let list = Rc::clone(&list);
+        Rc::new(move || {
+            let list = Rc::clone(&list);
+            client::run_async(client::status, move |status| populate(&list, status));
+        })
+    };
+    populate();
     {
-        let list = list.clone();
-        let message = message.clone();
-        refresh.connect_clicked(move |_| populate(&list, &message));
+        // Refresh whenever the page is shown, so states are never stale.
+        let populate = Rc::clone(&populate);
+        scroller.connect_map(move |_| populate());
     }
-    {
-        let list = list.clone();
-        let message = message.clone();
-        rescan.connect_clicked(move |_| {
-            message.set_text("Rescanning hardware…");
-            let list = list.clone();
-            let message = message.clone();
-            client::run_async(client::rescan, move |result| {
-                show_result(&message, result);
-                populate(&list, &message);
-            });
-        });
-    }
-    {
-        let list = list.clone();
-        let message = message.clone();
-        reapply.connect_clicked(move |_| {
-            message.set_text("Re-applying the active profile…");
-            let list = list.clone();
-            let message = message.clone();
-            client::run_async(client::reapply, move |result| {
-                show_result(&message, result);
-                populate(&list, &message);
+    for (button, start, work) in [
+        (
+            &rescan,
+            "Rescanning hardware…",
+            client::rescan as fn() -> Result<String, String>,
+        ),
+        (&reapply, "Re-applying the active profile…", client::reapply),
+    ] {
+        let populate = Rc::clone(&populate);
+        let buttons = [rescan.clone(), reapply.clone()];
+        button.connect_clicked(move |_| {
+            for button in &buttons {
+                button.set_sensitive(false);
+            }
+            ui_kit::toast(start, Tone::Info);
+            let populate = Rc::clone(&populate);
+            let buttons = buttons.clone();
+            client::run_async(work, move |result| {
+                for button in &buttons {
+                    button.set_sensitive(true);
+                }
+                ui_kit::toast_result(&result);
+                populate();
             });
         });
     }
@@ -70,124 +88,126 @@ fn clear(container: &GtkBox) {
     }
 }
 
-fn populate(list: &GtkBox, message: &Label) {
+fn section(title: &str, body: &impl IsA<gtk::Widget>) -> GtkBox {
+    let box_ = GtkBox::new(Orientation::Vertical, 8);
+    box_.append(&label(title, "field-label"));
+    box_.append(body);
+    box_
+}
+
+fn populate(list: &GtkBox, status: Result<client::ServiceStatus, String>) {
     clear(list);
-    let status = match client::status() {
+    let status = match status {
         Ok(status) => status,
         Err(error) => {
-            let card = GtkBox::new(Orientation::Vertical, 4);
-            card.add_css_class("card-error");
-            card.append(&label("Service unavailable", "notice-title"));
-            card.append(&ui_kit::wrapped(&error, "value-muted"));
-            list.append(&card);
+            list.append(&ui_kit::unavailable("The service is unavailable", &error));
             return;
         }
     };
-    message.remove_css_class("error-text");
-    message.set_text(&format!(
-        "Service {} · active profile: {}",
-        status.version,
-        status.active_profile_name.as_deref().unwrap_or("none")
+    for device in &status.devices {
+        list.append(&device_card(device));
+    }
+}
+
+fn device_card(device: &DeviceStatus) -> GtkBox {
+    let card = GtkBox::new(Orientation::Vertical, 16);
+    card.add_css_class("card");
+
+    let head = GtkBox::new(Orientation::Horizontal, 14);
+    let icon_tile = GtkBox::new(Orientation::Horizontal, 0);
+    icon_tile.add_css_class("device-icon");
+    icon_tile.set_valign(gtk::Align::Center);
+    icon_tile.append(&ui_kit::icon(device_icon(&device.id), 20));
+    head.append(&icon_tile);
+    let titles = GtkBox::new(Orientation::Vertical, 2);
+    titles.set_hexpand(true);
+    titles.set_valign(gtk::Align::Center);
+    let title = label(&device.name, "row-title");
+    title.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    titles.append(&title);
+    titles.append(&label(
+        &format!("{} · {}", device.manufacturer, device.kind),
+        "row-subtitle",
     ));
+    head.append(&titles);
+    let state = ui_kit::pill_for_state(&format!("{:?}", device.state).to_lowercase());
+    head.append(&state);
+    card.append(&head);
 
-    for device in status.devices {
-        let (card, body) = card(None);
-        let head = GtkBox::new(Orientation::Horizontal, 8);
-        let title = label(&device.name, "row-title");
-        title.set_ellipsize(gtk::pango::EllipsizeMode::End);
-        title.set_hexpand(true);
-        head.append(&title);
-        head.append(&pill_for_state(&format!("{:?}", device.state).to_lowercase()));
-        let spacer = GtkBox::new(Orientation::Horizontal, 0);
-        spacer.set_hexpand(true);
-        head.append(&spacer);
-        let kind = label(
-            &format!("{} · {}", device.manufacturer, device.kind),
-            "field-hint",
-        );
-        kind.set_ellipsize(gtk::pango::EllipsizeMode::End);
-        head.append(&kind);
-        body.append(&head);
+    let facts = GtkBox::new(Orientation::Horizontal, 16);
+    facts.set_homogeneous(true);
+    facts.add_css_class("stat-row");
+    for (caption, value) in [
+        ("Firmware", device.firmware.clone()),
+        ("Connection", device.location.clone()),
+        ("Adapter", Some(device.id.clone())),
+    ] {
+        let (stat, text) = ui_kit::stat(caption);
+        text.remove_css_class("stat-small");
+        text.add_css_class("kv-value");
+        let value = value.unwrap_or_else(|| "—".to_string());
+        text.set_text(&value);
+        text.set_tooltip_text(Some(&value));
+        facts.append(&stat);
+    }
+    card.append(&facts);
 
-        let mut facts: Vec<String> = Vec::new();
-        if let Some(firmware) = &device.firmware {
-            facts.push(format!("firmware {firmware}"));
-        }
-        if let Some(location) = &device.location {
-            facts.push(location.clone());
-        }
-        facts.push(device.id.clone());
-        body.append(&ui_kit::wrapped(&facts.join(" · "), "value-muted"));
-
-        if !device.zones.is_empty() {
-            body.append(&label("Zones", "field-label"));
-            let zones = FlowBox::new();
-            zones.set_selection_mode(gtk::SelectionMode::None);
-            zones.set_column_spacing(6);
-            zones.set_row_spacing(4);
-            zones.set_max_children_per_line(4);
-            for zone in &device.zones {
-                zones.insert(
-                    &pill(
-                        &format!("{} · {} LEDs", zone.name, zone.led_count),
-                        "pill-muted",
-                    ),
-                    -1,
-                );
-            }
-            body.append(&zones);
-        }
-        if !device.fans.is_empty() {
-            let fans = GtkBox::new(Orientation::Vertical, 3);
-            fans.append(&label("Fans", "field-label"));
-            for fan in &device.fans {
-                fans.append(&label(
-                    &format!(
-                        "{} — {}{}",
-                        fan.name,
-                        fan.rpm
-                            .map(|rpm| format!("{rpm:.0} RPM"))
-                            .unwrap_or_else(|| "—".to_string()),
-                        if fan.controllable { "" } else { " · monitor only" }
-                    ),
-                    "value-muted",
-                ));
-            }
-            body.append(&fans);
-        }
-        if !device.capabilities.is_empty() {
-            body.append(&label("Supports", "field-label"));
-            let capabilities = FlowBox::new();
-            capabilities.set_selection_mode(gtk::SelectionMode::None);
-            capabilities.set_column_spacing(6);
-            capabilities.set_row_spacing(4);
-            capabilities.set_max_children_per_line(4);
-            for capability in &device.capabilities {
-                capabilities.insert(&pill(capability, "pill-accent"), -1);
-            }
-            body.append(&capabilities);
-        }
-        if !device.dependencies.is_empty() {
-            body.append(&ui_kit::wrapped(
-                &format!("Requires: {}", device.dependencies.join(" · ")),
-                "field-hint",
+    let details = GtkBox::new(Orientation::Vertical, 14);
+    if !device.zones.is_empty() {
+        let zones = WrapBox::new(6, 6);
+        for zone in &device.zones {
+            zones.append(&label(
+                &format!(
+                    "{} · {} LED{}",
+                    zone.name,
+                    zone.led_count,
+                    if zone.led_count == 1 { "" } else { "s" }
+                ),
+                "tag",
             ));
         }
-        for warning in &device.warnings {
-            let notice = GtkBox::new(Orientation::Vertical, 2);
-            notice.add_css_class("card-warning");
-            notice.append(&ui_kit::wrapped(warning, "value-muted"));
-            body.append(&notice);
-        }
-        if let Some(error) = &device.error {
-            let notice = GtkBox::new(Orientation::Vertical, 2);
-            notice.add_css_class("card-error");
-            notice.append(&ui_kit::wrapped(error, "value-muted"));
-            body.append(&notice);
-        }
-        if let Some(troubleshooting) = &device.troubleshooting {
-            body.append(&ui_kit::wrapped(troubleshooting, "field-hint"));
-        }
-        list.append(&card);
+        details.append(&section("Lighting zones", &zones));
     }
+    if !device.fans.is_empty() {
+        let fans = WrapBox::new(6, 6);
+        for fan in &device.fans {
+            fans.append(&label(
+                &format!(
+                    "{} · {}{}",
+                    fan.name,
+                    fan.rpm
+                        .map(|rpm| format!("{rpm:.0} RPM"))
+                        .unwrap_or_else(|| "—".to_string()),
+                    if fan.controllable { "" } else { " · monitor only" }
+                ),
+                "tag",
+            ));
+        }
+        details.append(&section("Fans and pump", &fans));
+    }
+    if !device.capabilities.is_empty() {
+        let capabilities = WrapBox::new(6, 6);
+        for capability in &device.capabilities {
+            capabilities.append(&label(capability, "tag tag-accent"));
+        }
+        details.append(&section("Supports", &capabilities));
+    }
+    if !device.dependencies.is_empty() {
+        details.append(&ui_kit::wrapped(
+            &format!("Requires {}", device.dependencies.join(" · ")),
+            "field-hint",
+        ));
+    }
+    card.append(&details);
+
+    for warning in &device.warnings {
+        card.append(&ui_kit::notice("warning", warning));
+    }
+    if let Some(error) = &device.error {
+        card.append(&ui_kit::notice("error", error));
+    }
+    if let Some(troubleshooting) = &device.troubleshooting {
+        card.append(&ui_kit::notice("info", troubleshooting));
+    }
+    card
 }

@@ -42,6 +42,8 @@ pub struct ServiceStatus {
 pub struct ThemeInfo {
     pub id: String,
     pub name: String,
+    #[serde(default)]
+    pub description: String,
 }
 
 #[derive(Clone, Debug, Deserialize)]

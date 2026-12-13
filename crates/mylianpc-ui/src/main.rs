@@ -7,6 +7,7 @@
 //! decoration, the X11 window manager, or GTK's default decoration).
 
 mod client;
+mod icons;
 mod pages;
 mod ui_kit;
 mod widgets;
@@ -17,9 +18,11 @@ use std::rc::Rc;
 use gtk4 as gtk;
 use gtk::prelude::*;
 use gtk::{
-    Application, ApplicationWindow, Box as GtkBox, Button, DrawingArea, Image, Label,
+    Application, ApplicationWindow, Box as GtkBox, DrawingArea, Image, Label,
     ListBox, ListBoxRow, Orientation, Overlay, SelectionMode, Stack,
 };
+
+use ui_kit::Tone;
 
 fn main() -> gtk::glib::ExitCode {
     let page = std::env::var("MYLIANPC_PAGE").ok();
@@ -41,37 +44,129 @@ fn install_css() {
             &provider,
             gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
         );
+        icons::install(&display);
     }
 }
 
 const NAV: &[(&str, &str, &str)] = &[
-    ("dashboard", "Dashboard", "view-grid-symbolic"),
-    ("lighting", "Lighting", "applications-graphics-symbolic"),
-    ("lcd", "LCD", "view-fullscreen-symbolic"),
-    ("profiles", "Profiles", "folder-documents-symbolic"),
-    ("cooling", "Cooling", "applications-science-symbolic"),
-    ("devices", "Devices", "computer-symbolic"),
-    ("settings", "Settings", "preferences-system-symbolic"),
-    ("about", "About", "help-about-symbolic"),
+    ("dashboard", "Dashboard", "mylianpc-dashboard-symbolic"),
+    ("lighting", "Lighting", "mylianpc-lighting-symbolic"),
+    ("lcd", "LCD", "mylianpc-lcd-symbolic"),
+    ("profiles", "Profiles", "mylianpc-profiles-symbolic"),
+    ("cooling", "Cooling", "mylianpc-cooling-symbolic"),
+    ("devices", "Devices", "mylianpc-devices-symbolic"),
+    ("settings", "Settings", "mylianpc-settings-symbolic"),
+    ("about", "About", "mylianpc-about-symbolic"),
 ];
 
+/// The bottom-centre notification used for every action result.
 struct Toast {
+    revealer: gtk::Revealer,
+    frame: GtkBox,
+    icon: Image,
     label: Label,
+    generation: Cell<u64>,
 }
 
 impl Toast {
-    fn show(&self, message: &str, error: bool) {
-        self.label.remove_css_class("error-text");
-        self.label.remove_css_class("success-text");
-        self.label
-            .add_css_class(if error { "error-text" } else { "success-text" });
-        self.label.set_text(message);
-        self.label.set_visible(true);
-        let label = self.label.clone();
-        gtk::glib::timeout_add_seconds_local_once(4, move || {
-            label.set_visible(false);
+    fn new() -> Rc<Self> {
+        let frame = GtkBox::new(Orientation::Horizontal, 10);
+        frame.add_css_class("toast");
+        let icon = ui_kit::icon("mylianpc-ok-symbolic", 16);
+        icon.add_css_class("toast-icon");
+        icon.set_valign(gtk::Align::Start);
+        let label = Label::new(None);
+        label.set_wrap(true);
+        label.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+        label.set_max_width_chars(70);
+        label.set_xalign(0.0);
+        label.add_css_class("toast-text");
+        frame.append(&icon);
+        frame.append(&label);
+        let close = ui_kit::icon_button("window-close-symbolic", "Dismiss");
+        close.add_css_class("toast-close");
+        close.set_valign(gtk::Align::Start);
+        frame.append(&close);
+        let revealer = gtk::Revealer::new();
+        revealer.set_transition_type(gtk::RevealerTransitionType::SlideUp);
+        revealer.set_transition_duration(180);
+        revealer.set_halign(gtk::Align::Center);
+        revealer.set_valign(gtk::Align::End);
+        revealer.set_margin_bottom(20);
+        revealer.set_margin_start(24);
+        revealer.set_margin_end(24);
+        revealer.set_child(Some(&frame));
+        let toast = Rc::new(Self {
+            revealer,
+            frame,
+            icon,
+            label,
+            generation: Cell::new(0),
+        });
+        {
+            let revealer = toast.revealer.clone();
+            close.connect_clicked(move |_| revealer.set_reveal_child(false));
+        }
+        toast
+    }
+
+    fn show(self: &Rc<Self>, message: &str, tone: Tone) {
+        for class in ["toast-info", "toast-success", "toast-error"] {
+            self.frame.remove_css_class(class);
+        }
+        let (class, icon) = match tone {
+            Tone::Info => ("toast-info", "mylianpc-info-symbolic"),
+            Tone::Success => ("toast-success", "mylianpc-ok-symbolic"),
+            Tone::Error => ("toast-error", "mylianpc-error-symbolic"),
+        };
+        self.frame.add_css_class(class);
+        self.icon.set_icon_name(Some(icon));
+        self.label.set_text(message.trim());
+        self.revealer.set_reveal_child(true);
+        let generation = self.generation.get().wrapping_add(1);
+        self.generation.set(generation);
+        // Errors stay longer: they usually need reading.
+        let seconds = match tone {
+            Tone::Error => 8,
+            _ => 4,
+        };
+        let toast = Rc::clone(self);
+        gtk::glib::timeout_add_seconds_local_once(seconds, move || {
+            if toast.generation.get() == generation {
+                toast.revealer.set_reveal_child(false);
+            }
         });
     }
+}
+
+fn draw_logo(context: &gtk::cairo::Context, width: i32, height: i32) {
+    let center = width as f64 / 2.0;
+    let center_y = height as f64 / 2.0;
+    let radius = (width.min(height) as f64 / 2.0) - 1.0;
+    context.set_source_rgb(0.03, 0.06, 0.09);
+    context.rectangle(0.0, 0.0, width as f64, height as f64);
+    let _ = context.fill();
+    context.set_line_width(radius * 0.2);
+    context.set_source_rgb(0.0, 0.78, 0.61);
+    context.arc(center, center_y, radius * 0.62, -2.2, 1.1);
+    let _ = context.stroke();
+    context.set_source_rgb(0.54, 0.42, 1.0);
+    context.arc(center, center_y, radius * 0.62, 1.3, 3.9);
+    let _ = context.stroke();
+    context.set_source_rgb(0.91, 0.94, 0.97);
+    context.arc(center, center_y, radius * 0.22, 0.0, std::f64::consts::TAU);
+    let _ = context.fill();
+}
+
+/// The brand mark, drawn so it stays crisp at any scale.
+pub fn logo(size: i32) -> DrawingArea {
+    let logo = DrawingArea::new();
+    logo.set_content_width(size);
+    logo.set_content_height(size);
+    logo.add_css_class("logo");
+    logo.set_valign(gtk::Align::Center);
+    logo.set_draw_func(|_, context, width, height| draw_logo(context, width, height));
+    logo
 }
 
 fn build_ui(app: &Application, page: Option<&str>) {
@@ -84,9 +179,16 @@ fn build_ui(app: &Application, page: Option<&str>) {
     gtk::Window::set_default_icon_name("mylianpc");
     install_css();
 
+    let toast = Toast::new();
+    {
+        let toast = Rc::clone(&toast);
+        ui_kit::set_toaster(move |message, tone| toast.show(message, tone));
+    }
+
     let stack = Stack::new();
     stack.set_transition_type(gtk::StackTransitionType::Crossfade);
     stack.set_transition_duration(120);
+    stack.set_hexpand(true);
     let page_defs: [(&str, &str, gtk::Widget); 8] = [
         ("dashboard", "Dashboard", pages::dashboard::build()),
         ("lighting", "Lighting", pages::lighting::build()),
@@ -105,50 +207,18 @@ fn build_ui(app: &Application, page: Option<&str>) {
         stack.add_titled(widget, Some(name), title);
     }
 
-    // ------------------------------------------------------------------ toast
-    let toast = Rc::new(Toast {
-        label: {
-            let label = Label::new(None);
-            label.add_css_class("toast");
-            label.set_halign(gtk::Align::End);
-            label.set_valign(gtk::Align::End);
-            label.set_margin_end(20);
-            label.set_margin_bottom(18);
-            label.set_visible(false);
-            label
-        },
-    });
-
     // ------------------------------------------------------------------ sidebar
-    let sidebar = GtkBox::new(Orientation::Vertical, 10);
+    let sidebar = GtkBox::new(Orientation::Vertical, 0);
     sidebar.add_css_class("sidebar");
-    sidebar.set_size_request(222, -1);
+    sidebar.set_size_request(220, -1);
+    // A child that expands (the profile name) must not widen the sidebar.
+    sidebar.set_hexpand(false);
 
-    let brand = GtkBox::new(Orientation::Horizontal, 10);
-    brand.set_margin_start(6);
-    brand.set_margin_bottom(10);
-    let logo = DrawingArea::new();
-    logo.set_content_width(32);
-    logo.set_content_height(32);
-    logo.set_draw_func(|_, context, width, height| {
-        let center = width as f64 / 2.0;
-        let radius = (width.min(height) as f64 / 2.0) - 1.0;
-        context.set_source_rgb(0.02, 0.06, 0.09);
-        context.arc(center, center, radius, 0.0, std::f64::consts::TAU);
-        let _ = context.fill();
-        context.set_source_rgb(0.0, 0.88, 0.69);
-        context.set_line_width(3.0);
-        context.arc(center, center, radius - 3.0, -2.2, 1.1);
-        let _ = context.stroke();
-        context.set_source_rgb(0.54, 0.42, 1.0);
-        context.arc(center, center, radius - 3.0, 1.2, 3.4);
-        let _ = context.stroke();
-        context.set_source_rgb(0.91, 0.94, 0.97);
-        context.arc(center, center, 4.0, 0.0, std::f64::consts::TAU);
-        let _ = context.fill();
-    });
-    brand.append(&logo);
-    let brand_text = GtkBox::new(Orientation::Vertical, 0);
+    let brand = GtkBox::new(Orientation::Horizontal, 12);
+    brand.add_css_class("brand");
+    brand.append(&logo(34));
+    let brand_text = GtkBox::new(Orientation::Vertical, 1);
+    brand_text.set_valign(gtk::Align::Center);
     brand_text.append(&ui_kit::label("MyLianPC", "brand-title"));
     brand_text.append(&ui_kit::label("Hardware control", "brand-subtitle"));
     brand.append(&brand_text);
@@ -158,20 +228,16 @@ fn build_ui(app: &Application, page: Option<&str>) {
     nav.add_css_class("nav-list");
     nav.set_selection_mode(SelectionMode::Single);
     let mut rows = Vec::new();
-    for (name, title, icon) in NAV {
+    for (index, (name, title, icon)) in NAV.iter().enumerate() {
         let row = ListBoxRow::new();
-        let content = GtkBox::new(Orientation::Horizontal, 10);
+        let content = GtkBox::new(Orientation::Horizontal, 12);
         content.add_css_class("nav-row");
-        let icon_slot = GtkBox::new(Orientation::Horizontal, 0);
-        icon_slot.set_size_request(32, -1);
-        let image = Image::from_icon_name(icon);
-        image.set_pixel_size(20);
-        image.set_halign(gtk::Align::Center);
+        let image = ui_kit::icon(icon, 16);
         image.add_css_class("nav-icon");
-        icon_slot.append(&image);
-        content.append(&icon_slot);
-        content.append(&ui_kit::label(title, ""));
+        content.append(&image);
+        content.append(&ui_kit::label(title, "nav-label"));
         row.set_child(Some(&content));
+        row.set_tooltip_text(Some(&format!("{title}  (Ctrl+{})", index + 1)));
         nav.append(&row);
         rows.push(((*name).to_string(), row));
     }
@@ -181,53 +247,50 @@ fn build_ui(app: &Application, page: Option<&str>) {
     spacer.set_vexpand(true);
     sidebar.append(&spacer);
 
-    let footer = GtkBox::new(Orientation::Vertical, 6);
+    let footer = GtkBox::new(Orientation::Vertical, 10);
     footer.add_css_class("sidebar-footer");
-    let footer_body = GtkBox::new(Orientation::Vertical, 6);
-    footer.append(&footer_body);
-    let status_row = GtkBox::new(Orientation::Horizontal, 7);
-    let dot = Label::new(Some("●"));
-    dot.add_css_class("error-text");
-    let status_text = ui_kit::label("Connecting…", "row-subtitle");
+    let status_card = GtkBox::new(Orientation::Vertical, 8);
+    status_card.add_css_class("status-card");
+    let status_row = GtkBox::new(Orientation::Horizontal, 8);
+    let dot = ui_kit::status_dot("dot-muted");
+    let status_text = ui_kit::label("Connecting…", "status-title");
     status_text.set_ellipsize(gtk::pango::EllipsizeMode::End);
     status_row.append(&dot);
     status_row.append(&status_text);
-    footer_body.append(&status_row);
-    let profile_text = ui_kit::label("Profile: —", "row-subtitle");
+    status_card.append(&status_row);
+    let profile_row = GtkBox::new(Orientation::Horizontal, 6);
+    profile_row.append(&ui_kit::label("Profile", "status-caption"));
+    let profile_text = ui_kit::label("—", "status-value");
     profile_text.set_ellipsize(gtk::pango::EllipsizeMode::End);
-    footer_body.append(&profile_text);
-    let socket_text = ui_kit::label("", "field-hint");
-    socket_text.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
-    socket_text.set_tooltip_text(Some(&mylianpc_core::ipc::socket_path().display().to_string()));
-    footer_body.append(&socket_text);
-    let reapply = Button::new();
-    reapply.add_css_class("btn");
-    reapply.add_css_class("btn-secondary");
-    reapply.set_margin_top(4);
-    let reapply_content = GtkBox::new(Orientation::Horizontal, 6);
-    let refresh_icon = Image::from_icon_name("view-refresh-symbolic");
-    refresh_icon.set_pixel_size(16);
-    reapply_content.append(&refresh_icon);
-    reapply_content.append(&ui_kit::label("Re-apply profile", ""));
-    reapply.set_child(Some(&reapply_content));
-    {
-        let toast = Rc::clone(&toast);
-        reapply.connect_clicked(move |_| {
-            let toast = Rc::clone(&toast);
-            toast.show("Re-applying the active profile…", false);
-            client::run_async(client::reapply, move |result| match result {
-                Ok(message) => toast.show(&message, false),
-                Err(error) => toast.show(&error, true),
-            });
+    profile_text.set_hexpand(true);
+    profile_text.set_xalign(1.0);
+    profile_row.append(&profile_text);
+    status_card.append(&profile_row);
+    status_card.set_tooltip_text(Some(&format!(
+        "Service socket: {}",
+        mylianpc_core::ipc::socket_path().display()
+    )));
+    footer.append(&status_card);
+    let reapply = ui_kit::icon_label_button(
+        "mylianpc-refresh-symbolic",
+        "Re-apply profile",
+        "btn-secondary",
+    );
+    reapply.set_tooltip_text(Some(
+        "Send the active profile's lighting, LCD and cooling to every device again",
+    ));
+    reapply.connect_clicked(move |button| {
+        button.set_sensitive(false);
+        ui_kit::toast("Re-applying the active profile…", Tone::Info);
+        let button = button.clone();
+        client::run_async(client::reapply, move |result| {
+            button.set_sensitive(true);
+            ui_kit::toast_result(&result);
         });
-    }
-    footer_body.append(&reapply);
+    });
+    footer.append(&reapply);
     sidebar.append(&footer);
     {
-        let dot = dot.clone();
-        let status_text = status_text.clone();
-        let profile_text = profile_text.clone();
-        let socket_text = socket_text.clone();
         let busy = Rc::new(Cell::new(false));
         let refresh_footer = {
             let busy = Rc::clone(&busy);
@@ -238,35 +301,38 @@ fn build_ui(app: &Application, page: Option<&str>) {
                 let dot = dot.clone();
                 let status_text = status_text.clone();
                 let profile_text = profile_text.clone();
-                let socket_text = socket_text.clone();
                 let busy = Rc::clone(&busy);
                 client::run_async(client::status, move |status| {
                     busy.set(false);
                     match status {
                         Ok(status) => {
-                            dot.remove_css_class("error-text");
-                            dot.remove_css_class("success-text");
-                            dot.add_css_class("success-text");
+                            let connected = status
+                                .devices
+                                .iter()
+                                .filter(|device| {
+                                    format!("{:?}", device.state).to_lowercase() == "connected"
+                                })
+                                .count();
+                            let all = connected == status.devices.len();
+                            ui_kit::set_dot_kind(&dot, if all { "dot-ok" } else { "dot-warn" });
                             status_text.set_text(&format!(
-                                "Service {} · {} device(s)",
-                                status.version,
+                                "{connected} of {} devices online",
                                 status.devices.len()
                             ));
-                            profile_text.set_text(&format!(
-                                "Profile: {}",
-                                status.active_profile_name.as_deref().unwrap_or("none")
-                            ));
+                            status_text.set_tooltip_text(Some(&format!(
+                                "Service {}",
+                                status.version
+                            )));
+                            profile_text.set_text(
+                                status.active_profile_name.as_deref().unwrap_or("None"),
+                            );
                         }
                         Err(_) => {
-                            dot.remove_css_class("success-text");
-                            dot.remove_css_class("error-text");
-                            dot.add_css_class("error-text");
+                            ui_kit::set_dot_kind(&dot, "dot-error");
                             status_text.set_text("Service unavailable");
-                            profile_text.set_text("Profile: —");
+                            profile_text.set_text("—");
                         }
                     }
-                    socket_text
-                        .set_text(&mylianpc_core::ipc::socket_path().display().to_string());
                 });
             }
         };
@@ -280,20 +346,11 @@ fn build_ui(app: &Application, page: Option<&str>) {
     // --------------------------------------------------------------- content
     let overlay = Overlay::new();
     overlay.set_child(Some(&stack));
-    overlay.add_overlay(&toast.label);
+    overlay.add_overlay(&toast.revealer);
+    overlay.set_hexpand(true);
 
     let main = GtkBox::new(Orientation::Horizontal, 0);
-    if std::env::var_os("MYLIANPC_DEBUG_SIZES").is_some() {
-        for (name, widget) in [
-            ("sidebar", sidebar.clone().upcast::<gtk::Widget>()),
-            ("stack", stack.clone().upcast::<gtk::Widget>()),
-            ("overlay", overlay.clone().upcast::<gtk::Widget>()),
-            ("toast", toast.label.clone().upcast::<gtk::Widget>()),
-        ] {
-            let (min, natural, _, _) = widget.measure(gtk::Orientation::Horizontal, -1);
-            eprintln!("{name}: min {min}, natural {natural}");
-        }
-    }
+    main.add_css_class("app-root");
     main.append(&sidebar);
     main.append(&overlay);
 
@@ -304,26 +361,12 @@ fn build_ui(app: &Application, page: Option<&str>) {
     let window = ApplicationWindow::builder()
         .application(app)
         .title("MyLianPC")
-        .default_width(1150)
-        .default_height(800)
+        .default_width(window_size().0)
+        .default_height(window_size().1)
         .child(&main)
         .build();
     window.add_css_class("mylianpc");
     window.set_resizable(true);
-    if std::env::var_os("MYLIANPC_DEBUG_SIZES").is_some() {
-        let (min, natural, _, _) = window.measure(gtk::Orientation::Horizontal, -1);
-        eprintln!("window: min {min}, natural {natural}, resizable {}", window.is_resizable());
-        let window_for_idle = window.clone();
-        gtk::glib::idle_add_local_once(move || {
-            let (min, natural, _, _) = window_for_idle.measure(gtk::Orientation::Horizontal, -1);
-            eprintln!(
-                "window after present: min {min}, natural {natural}, resizable {}, size {}x{}",
-                window_for_idle.is_resizable(),
-                window_for_idle.width(),
-                window_for_idle.height()
-            );
-        });
-    }
     set_tone(&window);
     if let Some(settings) = gtk::Settings::default() {
         let window_for_theme = window.clone();
@@ -402,6 +445,9 @@ fn build_ui(app: &Application, page: Option<&str>) {
     window.add_controller(key);
 
     window.present();
+    if let Ok(path) = std::env::var("MYLIANPC_SCREENSHOT") {
+        schedule_screenshot(&window, path);
+    }
     // GTK focuses the first focusable control while mapping, which leaves a
     // bright focus ring on an untouched card. Start with no control focused;
     // Tab and the shortcuts still work normally.
@@ -409,6 +455,61 @@ fn build_ui(app: &Application, page: Option<&str>) {
     gtk::glib::timeout_add_local_once(std::time::Duration::from_millis(60), move || {
         gtk::prelude::GtkWindowExt::set_focus(&window_for_focus, None::<&gtk::Widget>);
     });
+}
+
+/// Development helper: `MYLIANPC_SCREENSHOT=/path.png` renders the window's
+/// own contents to a PNG once the first readings have arrived, then quits.
+/// It works on headless backends such as Broadway, so documentation
+/// screenshots never need a desktop capture tool.
+fn schedule_screenshot(window: &ApplicationWindow, path: String) {
+    let delay = std::env::var("MYLIANPC_SCREENSHOT_DELAY_MS")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(2500);
+    let window = window.clone();
+    let attempts = Rc::new(Cell::new(0u32));
+    gtk::glib::timeout_add_local(std::time::Duration::from_millis(delay), move || {
+        let paintable = gtk::WidgetPaintable::new(window.child().as_ref());
+        let (width, height) = (window.width(), window.height());
+        let snapshot = gtk::Snapshot::new();
+        paintable.snapshot(&snapshot, width as f64, height as f64);
+        let texture = snapshot.to_node().and_then(|node| {
+            window
+                .renderer()
+                .map(|renderer| renderer.render_texture(&node, None))
+        });
+        let done = match texture {
+            Some(texture) => {
+                if let Err(error) = texture.save_to_png(&path) {
+                    eprintln!("screenshot: {error}");
+                }
+                true
+            }
+            // The first frame may not have been drawn yet; try again.
+            None => {
+                attempts.set(attempts.get() + 1);
+                window.queue_draw();
+                attempts.get() > 20
+            }
+        };
+        if done {
+            if let Some(app) = window.application() {
+                app.quit();
+            }
+            return gtk::glib::ControlFlow::Break;
+        }
+        gtk::glib::ControlFlow::Continue
+    });
+}
+
+fn window_size() -> (i32, i32) {
+    std::env::var("MYLIANPC_WINDOW_SIZE")
+        .ok()
+        .and_then(|value| {
+            let (width, height) = value.split_once('x')?;
+            Some((width.trim().parse().ok()?, height.trim().parse().ok()?))
+        })
+        .unwrap_or((1150, 800))
 }
 
 fn focused_dropdown(window: &ApplicationWindow) -> Option<gtk::DropDown> {

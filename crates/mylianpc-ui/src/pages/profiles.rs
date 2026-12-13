@@ -6,24 +6,38 @@ use std::rc::Rc;
 use chrono::Utc;
 use gtk4 as gtk;
 use gtk::prelude::*;
-use gtk::{Box as GtkBox, Entry, Label, Orientation};
+use gtk::{Box as GtkBox, Button, Entry, Label, Orientation};
 use uuid::Uuid;
 
 use mylianpc_core::profile::{CoolingSettings, HardwareProfile, ProfileDocument};
 
 use crate::client;
-use crate::ui_kit::{
-    self, card, danger_button, label, page, pill, primary_button, secondary_button,
-};
-use crate::widgets::{message_label, show_error, show_result};
-use crate::ui_kit::prompt_text;
+use crate::ui_kit::{self, label, page_with_actions, prompt_text, Tone};
 
-struct State {
-    document: ProfileDocument,
+struct Profiles {
+    document: RefCell<ProfileDocument>,
+    list: GtkBox,
+    summary: Label,
+}
+
+impl Profiles {
+    /// Reloads the document from the service and redraws the list.
+    fn reload(self: &Rc<Self>) {
+        if let Ok(document) = client::profiles() {
+            *self.document.borrow_mut() = document;
+        }
+        rebuild(self);
+    }
+
+    /// Runs a profile action and reports it through a toast.
+    fn act(self: &Rc<Self>, result: Result<String, String>) {
+        self.reload();
+        ui_kit::toast_result(&result);
+    }
 }
 
 pub fn build() -> gtk::Widget {
-    let (scroller, content) = page(
+    let (scroller, content, header_actions) = page_with_actions(
         "Profiles",
         "One shared list for the whole machine. Activating a profile applies its lighting, LCD layout and cooling curves.",
     );
@@ -31,82 +45,72 @@ pub fn build() -> gtk::Widget {
     let document = match client::profiles() {
         Ok(document) => document,
         Err(error) => {
-            let card = GtkBox::new(Orientation::Vertical, 4);
-            card.add_css_class("card-error");
-            card.append(&label("Profiles unavailable", "notice-title"));
-            card.append(&ui_kit::wrapped(&error, "value-muted"));
-            content.append(&card);
+            content.append(&ui_kit::unavailable("Profiles are unavailable", &error));
             return scroller.upcast();
         }
     };
-    let state = Rc::new(RefCell::new(State { document }));
 
-    let active = label("", "value-muted");
-    content.append(&active);
-    let message = message_label();
+    let import = ui_kit::icon_label_button("mylianpc-import-symbolic", "Import…", "btn-secondary");
+    let export_all =
+        ui_kit::icon_label_button("mylianpc-export-symbolic", "Export all…", "btn-secondary");
+    header_actions.append(&import);
+    header_actions.append(&export_all);
 
-    let (save_card, save_body) = card(Some("Save the current settings"));
-    let save_row = GtkBox::new(Orientation::Horizontal, 10);
+    // ----------------------------------------------------------------- save
+    let (save_card, save_body, _) = ui_kit::card_with_header(
+        "Save the current settings",
+        Some("Captures the active lighting, LCD layout and cooling curves as a new profile."),
+    );
+    let save_row = GtkBox::new(Orientation::Horizontal, 8);
     let name = Entry::new();
-    name.set_placeholder_text(Some("New profile name"));
+    name.set_placeholder_text(Some("Profile name, e.g. Gaming"));
     name.set_hexpand(true);
-    let save = primary_button("Save as new profile");
+    let save = ui_kit::icon_label_button("mylianpc-add-symbolic", "Save profile", "btn-primary");
     save_row.append(&name);
     save_row.append(&save);
     save_body.append(&save_row);
-    save_body.append(&ui_kit::wrapped(
-        "Captures the active lighting, LCD layout and cooling curves.",
-        "field-hint",
-    ));
     content.append(&save_card);
 
-    let (list_card, list_body) = card(Some("Saved profiles"));
-    let list = GtkBox::new(Orientation::Vertical, 6);
-    list.add_css_class("profile-list");
+    // ----------------------------------------------------------------- list
+    let (list_card, list_body, list_actions) =
+        ui_kit::card_with_header("Saved profiles", None);
+    let summary = label("", "card-subtitle");
+    let reset = ui_kit::ghost_button("Restore examples");
+    reset.set_tooltip_text(Some("Replace the list with the four shipped example profiles"));
+    let refresh = ui_kit::icon_button("mylianpc-refresh-symbolic", "Reload the list");
+    list_actions.append(&summary);
+    list_actions.append(&reset);
+    list_actions.append(&refresh);
+    let list = GtkBox::new(Orientation::Vertical, 8);
     list_body.append(&list);
-    let toolbar = ui_kit::toolbar();
-    let import = secondary_button("Import…");
-    let export_all = secondary_button("Export all…");
-    let reset = secondary_button("Restore examples");
-    let refresh = secondary_button("Reload");
-    toolbar.insert(&import, -1);
-    toolbar.insert(&export_all, -1);
-    toolbar.insert(&reset, -1);
-    toolbar.insert(&refresh, -1);
-    list_body.append(&toolbar);
-    list_body.append(&message);
     content.append(&list_card);
 
-    rebuild(&list, &state, &active, &message);
+    let profiles = Rc::new(Profiles {
+        document: RefCell::new(document),
+        list,
+        summary,
+    });
+    rebuild(&profiles);
+
     {
-        let state = Rc::clone(&state);
-        let list = list.clone();
-        let active = active.clone();
-        let message = message.clone();
+        let profiles = Rc::clone(&profiles);
         refresh.connect_clicked(move |_| {
-            match client::profiles() {
-                Ok(document) => {
-                    state.borrow_mut().document = document;
-                    rebuild(&list, &state, &active, &message);
-                    show_result(&message, Ok("Profiles reloaded.".to_string()));
-                }
-                Err(error) => show_error(&message, error),
-            }
+            profiles.reload();
+            ui_kit::toast("Profiles reloaded.", Tone::Success);
         });
     }
     {
-        let state = Rc::clone(&state);
-        let list = list.clone();
-        let active = active.clone();
-        let message = message.clone();
-        let import = import.clone();
+        let profiles = Rc::clone(&profiles);
         import.connect_clicked(move |_| {
             let dialog = gtk::FileDialog::new();
             dialog.set_title("Import a profile");
-            let message = message.clone();
-            let state = Rc::clone(&state);
-            let list = list.clone();
-            let active = active.clone();
+            let filter = gtk::FileFilter::new();
+            filter.set_name(Some("MyLianPC profiles (JSON)"));
+            filter.add_suffix("json");
+            let filters = gtk::gio::ListStore::new::<gtk::FileFilter>();
+            filters.append(&filter);
+            dialog.set_filters(Some(&filters));
+            let profiles = Rc::clone(&profiles);
             dialog.open(
                 ui_kit::active_window().as_ref(),
                 None::<&gtk::gio::Cancellable>,
@@ -115,377 +119,312 @@ pub fn build() -> gtk::Widget {
                         return;
                     };
                     let Some(path) = file.path() else {
-                        show_error(&message, "The selected file has no local path.");
+                        ui_kit::toast("The selected file has no local path.", Tone::Error);
                         return;
                     };
                     match std::fs::read_to_string(&path) {
-                        Ok(json) => {
-                            let outcome = client::import_profile(&json);
-                            if let Ok(document) = client::profiles() {
-                                state.borrow_mut().document = document;
-                            }
-                            rebuild(&list, &state, &active, &message);
-                            show_result(&message, outcome);
-                        }
-                        Err(error) => {
-                            show_error(&message, format!("Could not read the file: {error}"))
-                        }
-                    }
-                },
-            );
-        });
-    }
-    {
-        let message = message.clone();
-        export_all.connect_clicked(move |_| {
-            let document = match client::profiles() {
-                Ok(document) => document,
-                Err(error) => {
-                    show_error(&message, error);
-                    return;
-                }
-            };
-            let json = match serde_json::to_string_pretty(&document) {
-                Ok(json) => json,
-                Err(error) => {
-                    show_error(&message, format!("Could not serialize profiles: {error}"));
-                    return;
-                }
-            };
-            let dialog = gtk::FileDialog::new();
-            dialog.set_title("Export all profiles");
-            dialog.set_initial_name(Some(&format!(
-                "mylianpc-profiles-{}.json",
-                chrono::Local::now().format("%Y-%m-%d")
-            )));
-            let message = message.clone();
-            dialog.save(
-                ui_kit::active_window().as_ref(),
-                None::<&gtk::gio::Cancellable>,
-                move |result| {
-                    let Ok(file) = result else {
-                        return;
-                    };
-                    let Some(path) = file.path() else {
-                        show_error(&message, "The selected file has no local path.");
-                        return;
-                    };
-                    match std::fs::write(&path, json) {
-                        Ok(()) => show_result(
-                            &message,
-                            Ok(format!(
-                                "All profiles exported to {}.",
-                                path.display()
-                            )),
+                        Ok(json) => profiles.act(client::import_profile(&json)),
+                        Err(error) => ui_kit::toast(
+                            &format!("Could not read the file: {error}"),
+                            Tone::Error,
                         ),
-                        Err(error) => {
-                            show_error(&message, format!("Could not write: {error}"))
-                        }
                     }
                 },
             );
         });
     }
+    export_all.connect_clicked(move |_| {
+        let document = match client::profiles() {
+            Ok(document) => document,
+            Err(error) => {
+                ui_kit::toast(&error, Tone::Error);
+                return;
+            }
+        };
+        let json = match serde_json::to_string_pretty(&document) {
+            Ok(json) => json,
+            Err(error) => {
+                ui_kit::toast(&format!("Could not serialize profiles: {error}"), Tone::Error);
+                return;
+            }
+        };
+        save_file(
+            "Export all profiles",
+            &format!("mylianpc-profiles-{}.json", chrono::Local::now().format("%Y-%m-%d")),
+            json,
+            "All profiles exported to",
+        );
+    });
     {
-        let state = Rc::clone(&state);
-        let list = list.clone();
-        let active = active.clone();
-        let message = message.clone();
+        let profiles = Rc::clone(&profiles);
         reset.connect_clicked(move |_| {
+            let profiles = Rc::clone(&profiles);
             ui_kit::confirm(
                 "Restore the example profiles?",
                 "The current profile list is replaced by the four shipped examples. Work becomes active again.",
                 "Restore",
                 true,
-                {
-                    let state = Rc::clone(&state);
-                    let list = list.clone();
-                    let active = active.clone();
-                    let message = message.clone();
-                    move || {
-                        let outcome = client::reset_profiles();
-                        if let Ok(document) = client::profiles() {
-                            state.borrow_mut().document = document;
-                        }
-                        rebuild(&list, &state, &active, &message);
-                        show_result(&message, outcome);
-                    }
-                },
+                move || profiles.act(client::reset_profiles()),
             );
         });
     }
-    {
-        let state = Rc::clone(&state);
-        let list = list.clone();
-        let active = active.clone();
-        let message = message.clone();
-        save.connect_clicked(move |_| {
+    let save_action = {
+        let profiles = Rc::clone(&profiles);
+        let name = name.clone();
+        move || {
             let name_text = name.text().to_string();
             if name_text.trim().is_empty() {
-                show_error(&message, "Enter a name for the new profile.");
+                name.add_css_class("invalid");
+                name.grab_focus();
+                ui_kit::toast("Enter a name for the new profile.", Tone::Error);
                 return;
             }
-            let lighting = match client::lighting() {
-                Ok(lighting) => lighting,
-                Err(error) => {
-                    show_error(&message, error);
-                    return;
+            name.remove_css_class("invalid");
+            let captured = (|| -> Result<HardwareProfile, String> {
+                let lighting = client::lighting()?;
+                let lcd = client::lcd()?.settings;
+                let cooling = client::cooling()?;
+                let curves = if cooling.curves.is_empty() {
+                    cooling.defaults
+                } else {
+                    cooling.curves
+                };
+                Ok(HardwareProfile {
+                    id: Uuid::new_v4(),
+                    name: name_text.trim().to_string(),
+                    lighting: Some(lighting),
+                    lcd: Some(lcd),
+                    cooling: Some(CoolingSettings { curves }),
+                    modified_utc: Utc::now(),
+                })
+            })();
+            match captured {
+                Ok(profile) => {
+                    let result = client::save_profile(profile);
+                    if result.is_ok() {
+                        name.set_text("");
+                    }
+                    profiles.act(result);
                 }
-            };
-            let lcd = match client::lcd() {
-                Ok(lcd) => lcd.settings,
-                Err(error) => {
-                    show_error(&message, error);
-                    return;
-                }
-            };
-            let cooling = match client::cooling() {
-                Ok(cooling) if !cooling.curves.is_empty() => cooling.curves,
-                Ok(cooling) => cooling.defaults,
-                Err(error) => {
-                    show_error(&message, error);
-                    return;
-                }
-            };
-            let profile = HardwareProfile {
-                id: Uuid::new_v4(),
-                name: name_text.trim().to_string(),
-                lighting: Some(lighting),
-                lcd: Some(lcd),
-                cooling: Some(CoolingSettings { curves: cooling }),
-                modified_utc: Utc::now(),
-            };
-            let outcome = client::save_profile(profile);
-            if let Ok(document) = client::profiles() {
-                state.borrow_mut().document = document;
+                Err(error) => ui_kit::toast(&error, Tone::Error),
             }
-            rebuild(&list, &state, &active, &message);
-            show_result(&message, outcome);
-        });
+        }
+    };
+    let save_action = Rc::new(save_action);
+    {
+        let save_action = Rc::clone(&save_action);
+        save.connect_clicked(move |_| save_action());
     }
+    name.connect_activate(move |_| save_action());
 
     scroller.upcast()
 }
 
-fn rebuild(list: &GtkBox, state: &Rc<RefCell<State>>, active_label: &Label, message: &Label) {
-    let message = (*message).clone();
-    while let Some(row) = list.first_child() {
-        list.remove(&row);
-    }
-    let active_id = state.borrow().document.active_profile_id;
-    let count = state.borrow().document.profiles.len();
-    let active_name = active_id
-        .and_then(|id| {
-            state
-                .borrow()
-                .document
-                .profiles
-                .iter()
-                .find(|profile| profile.id == id)
-                .map(|profile| profile.name.clone())
-        })
-        .unwrap_or_else(|| "none".to_string());
-    active_label.set_text(&format!("Active profile: {active_name} · {count} saved"));
+fn save_file(title: &str, initial_name: &str, contents: String, done: &'static str) {
+    let dialog = gtk::FileDialog::new();
+    dialog.set_title(title);
+    dialog.set_initial_name(Some(initial_name));
+    dialog.save(
+        ui_kit::active_window().as_ref(),
+        None::<&gtk::gio::Cancellable>,
+        move |result| {
+            let Ok(file) = result else {
+                return;
+            };
+            let Some(path) = file.path() else {
+                ui_kit::toast("The selected file has no local path.", Tone::Error);
+                return;
+            };
+            match std::fs::write(&path, contents) {
+                Ok(()) => ui_kit::toast(&format!("{done} {}.", path.display()), Tone::Success),
+                Err(error) => ui_kit::toast(&format!("Could not write: {error}"), Tone::Error),
+            }
+        },
+    );
+}
 
-    let profiles = state.borrow().document.profiles.clone();
-    for profile in profiles {
-        let body = GtkBox::new(Orientation::Vertical, 8);
-        body.add_css_class("row-padded");
-        body.add_css_class("profile-row");
-        let head = GtkBox::new(Orientation::Horizontal, 8);
-        let title_label = label(&profile.name, "row-title");
-        title_label.set_ellipsize(gtk::pango::EllipsizeMode::End);
-        title_label.set_hexpand(true);
-        head.append(&title_label);
-        if Some(profile.id) == active_id {
-            head.append(&pill("In use", "pill-ok"));
+fn menu_item(text: &str, icon: &str, destructive: bool) -> Button {
+    let button = Button::new();
+    button.add_css_class("menu-item");
+    if destructive {
+        button.add_css_class("destructive");
+    }
+    let content = GtkBox::new(Orientation::Horizontal, 10);
+    content.append(&ui_kit::icon(icon, 16));
+    content.append(&label(text, ""));
+    button.set_child(Some(&content));
+    button
+}
+
+fn rebuild(profiles: &Rc<Profiles>) {
+    while let Some(row) = profiles.list.first_child() {
+        profiles.list.remove(&row);
+    }
+    let document = profiles.document.borrow().clone();
+    let active_id = document.active_profile_id;
+    let count = document.profiles.len();
+    profiles.summary.set_text(&format!(
+        "{count} saved",
+    ));
+
+    if document.profiles.is_empty() {
+        profiles.list.append(&ui_kit::notice(
+            "info",
+            "No profiles yet. Save the current settings above, or restore the examples.",
+        ));
+        return;
+    }
+
+    // The active profile is listed first.
+    let mut ordered = document.profiles.clone();
+    ordered.sort_by_key(|profile| Some(profile.id) != active_id);
+
+    for profile in ordered {
+        let is_active = Some(profile.id) == active_id;
+        let row = GtkBox::new(Orientation::Horizontal, 14);
+        row.add_css_class("profile-row");
+        if is_active {
+            row.add_css_class("active");
         }
-        let metadata = GtkBox::new(Orientation::Vertical, 2);
-        metadata.append(&ui_kit::wrapped(
+
+        let text = GtkBox::new(Orientation::Vertical, 4);
+        text.set_hexpand(true);
+        text.set_valign(gtk::Align::Center);
+        let head = GtkBox::new(Orientation::Horizontal, 8);
+        let title = label(&profile.name, "row-title");
+        title.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        head.append(&title);
+        if is_active {
+            head.append(&ui_kit::pill("Active", "pill-ok"));
+        }
+        text.append(&head);
+        let lcd = profile
+            .lcd
+            .as_ref()
+            .map(|lcd| lcd.theme_id.replace('-', " "))
+            .unwrap_or_else(|| "no LCD layout".to_string());
+        let curves = profile
+            .cooling
+            .as_ref()
+            .map(|cooling| cooling.curves.len())
+            .unwrap_or(0);
+        let meta = label(
             &format!(
-                "{} · {} cooling curve(s) · modified {}",
-                profile
-                    .lcd
-                    .as_ref()
-                    .map(|lcd| lcd.theme_id.as_str())
-                    .unwrap_or("no LCD layout"),
-                profile
-                    .cooling
-                    .as_ref()
-                    .map(|cooling| cooling.curves.len())
-                    .unwrap_or(0),
+                "LCD {lcd} · {curves} cooling curve{} · modified {}",
+                if curves == 1 { "" } else { "s" },
                 profile
                     .modified_utc
                     .with_timezone(&chrono::Local)
-                    .format("%Y-%m-%d %H:%M")
+                    .format("%-d %b %Y, %H:%M")
             ),
             "row-subtitle",
-        ));
-        let actions = GtkBox::new(Orientation::Horizontal, 6);
-        let activate = if Some(profile.id) == active_id {
-            let button = secondary_button("Active");
-            button.set_sensitive(false);
-            button
-        } else {
-            primary_button("Activate")
-        };
-        let duplicate = ui_kit::ghost_button("Duplicate");
-        let rename = ui_kit::ghost_button("Rename");
-        let export = ui_kit::ghost_button("Export");
-        let delete = danger_button("Delete");
-        actions.append(&activate);
-        actions.append(&duplicate);
-        actions.append(&rename);
-        actions.append(&export);
-        actions.append(&delete);
-        body.append(&head);
-        body.append(&metadata);
-        body.append(&actions);
-        list.append(&body);
+        );
+        meta.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        text.append(&meta);
+        row.append(&text);
 
-        let list_for_activate = list.clone();
-        let state_for_activate = Rc::clone(state);
-        let active_for_activate = active_label.clone();
+        if !is_active {
+            let activate = ui_kit::primary_button("Activate");
+            activate.set_valign(gtk::Align::Center);
+            let profiles = Rc::clone(profiles);
+            let id = profile.id;
+            let name = profile.name.clone();
+            activate.connect_clicked(move |button| {
+                button.set_sensitive(false);
+                ui_kit::toast(&format!("Applying {name}…"), Tone::Info);
+                let profiles = Rc::clone(&profiles);
+                client::run_async(
+                    move || client::activate_profile(id),
+                    move |outcome| profiles.act(outcome),
+                );
+            });
+            row.append(&activate);
+        }
+
+        // Secondary actions live in a menu so each row has one obvious action.
+        let more = gtk::MenuButton::new();
+        more.set_icon_name("mylianpc-more-symbolic");
+        more.add_css_class("btn");
+        more.add_css_class("btn-ghost");
+        more.add_css_class("btn-icon");
+        more.set_valign(gtk::Align::Center);
+        more.set_tooltip_text(Some("More actions"));
+        let popover = gtk::Popover::new();
+        popover.add_css_class("menu-popover");
+        popover.set_has_arrow(false);
+        popover.set_position(gtk::PositionType::Bottom);
+        let menu = GtkBox::new(Orientation::Vertical, 2);
+        let rename = menu_item("Rename…", "mylianpc-edit-symbolic", false);
+        let duplicate = menu_item("Duplicate…", "mylianpc-copy-symbolic", false);
+        let export = menu_item("Export…", "mylianpc-export-symbolic", false);
+        let delete = menu_item("Delete", "mylianpc-delete-symbolic", true);
+        menu.append(&rename);
+        menu.append(&duplicate);
+        menu.append(&export);
+        menu.append(&ui_kit::separator());
+        menu.append(&delete);
+        popover.set_child(Some(&menu));
+        more.set_popover(Some(&popover));
+        row.append(&more);
+        profiles.list.append(&row);
+
         let id = profile.id;
         let name = profile.name.clone();
         {
-            let list = list_for_activate.clone();
-            let state = Rc::clone(&state_for_activate);
-            let active = active_for_activate.clone();
-            let message = message.clone();
-            activate.connect_clicked(move |_| {
-                message.set_text("Applying profile…");
-                let state = Rc::clone(&state);
-                let list = list.clone();
-                let active = active.clone();
-                let message = message.clone();
-                client::run_async(
-                    move || client::activate_profile(id),
-                    move |outcome| {
-                        if let Ok(document) = client::profiles() {
-                            state.borrow_mut().document = document;
-                        }
-                        rebuild(&list, &state, &active, &message);
-                        show_result(&message, outcome);
-                    },
-                );
-            });
-        }
-        {
-            let list = list_for_activate.clone();
-            let state = Rc::clone(&state_for_activate);
-            let active = active_for_activate.clone();
-            let message = message.clone();
-            let name = name.clone();
-            duplicate.connect_clicked(move |_| {
-                prompt_text("Duplicate profile", &format!("{name} copy"), {
-                    let state = Rc::clone(&state);
-                    let list = list.clone();
-                    let active = active.clone();
-                    let message = message.clone();
-                    move |new_name| {
-                        let outcome = client::duplicate_profile(id, new_name.trim());
-                        if let Ok(document) = client::profiles() {
-                            state.borrow_mut().document = document;
-                        }
-                        rebuild(&list, &state, &active, &message);
-                        show_result(&message, outcome);
-                    }
-                });
-            });
-        }
-        {
-            let list = list_for_activate.clone();
-            let state = Rc::clone(&state_for_activate);
-            let active = active_for_activate.clone();
-            let message = message.clone();
+            let profiles = Rc::clone(profiles);
+            let popover = popover.clone();
             let name = name.clone();
             rename.connect_clicked(move |_| {
-                prompt_text("Rename profile", &name, {
-                    let state = Rc::clone(&state);
-                    let list = list.clone();
-                    let active = active.clone();
-                    let message = message.clone();
-                    move |new_name| {
-                        let outcome = client::rename_profile(id, new_name.trim());
-                        if let Ok(document) = client::profiles() {
-                            state.borrow_mut().document = document;
-                        }
-                        rebuild(&list, &state, &active, &message);
-                        show_result(&message, outcome);
-                    }
+                popover.popdown();
+                let profiles = Rc::clone(&profiles);
+                prompt_text("Rename profile", &name, move |new_name| {
+                    profiles.act(client::rename_profile(id, new_name.trim()));
                 });
             });
         }
         {
-            let message = message.clone();
+            let profiles = Rc::clone(profiles);
+            let popover = popover.clone();
             let name = name.clone();
-            export.connect_clicked(move |_| {
-                let json = match client::export_profile(id) {
-                    Ok(json) => json,
-                    Err(error) => {
-                        show_error(&message, error);
-                        return;
-                    }
-                };
-                let dialog = gtk::FileDialog::new();
-                dialog.set_title("Export the profile");
-                dialog.set_initial_name(Some(&format!(
-                    "{}.json",
-                    name.replace(|c: char| !c.is_alphanumeric() && c != ' ', "")
-                        .trim()
-                )));
-                let message_for_save = message.clone();
-                dialog.save(
-                    ui_kit::active_window().as_ref(),
-                    None::<&gtk::gio::Cancellable>,
-                    move |result| {
-                        let Ok(file) = result else {
-                            return;
-                        };
-                        let Some(path) = file.path() else {
-                            show_error(&message_for_save, "The selected file has no local path.");
-                            return;
-                        };
-                        match std::fs::write(&path, json) {
-                            Ok(()) => show_result(
-                                &message_for_save,
-                                Ok(format!("Exported to {}.", path.display())),
-                            ),
-                            Err(error) => {
-                                show_error(&message_for_save, format!("Could not write: {error}"))
-                            }
-                        }
-                    },
-                );
+            duplicate.connect_clicked(move |_| {
+                popover.popdown();
+                let profiles = Rc::clone(&profiles);
+                prompt_text("Duplicate profile", &format!("{name} copy"), move |new_name| {
+                    profiles.act(client::duplicate_profile(id, new_name.trim()));
+                });
             });
         }
         {
-            let state = Rc::clone(&state_for_activate);
-            let list = list_for_activate.clone();
-            let active = active_for_activate.clone();
-            let message = message.clone();
+            let popover = popover.clone();
             let name = name.clone();
+            export.connect_clicked(move |_| {
+                popover.popdown();
+                match client::export_profile(id) {
+                    Ok(json) => save_file(
+                        "Export the profile",
+                        &format!(
+                            "{}.json",
+                            name.replace(|c: char| !c.is_alphanumeric() && c != ' ', "")
+                                .trim()
+                        ),
+                        json,
+                        "Exported to",
+                    ),
+                    Err(error) => ui_kit::toast(&error, Tone::Error),
+                }
+            });
+        }
+        {
+            let profiles = Rc::clone(profiles);
             delete.connect_clicked(move |_| {
+                popover.popdown();
+                let profiles = Rc::clone(&profiles);
                 ui_kit::confirm(
-                    &format!("Delete the profile '{name}'?"),
+                    &format!("Delete the profile “{name}”?"),
                     "This removes it from the shared list. Other profiles are untouched.",
                     "Delete",
                     true,
-                    {
-                        let state = Rc::clone(&state);
-                        let list = list.clone();
-                        let active = active.clone();
-                        let message = message.clone();
-                        move || {
-                            let outcome = client::delete_profile(id);
-                            if let Ok(document) = client::profiles() {
-                                state.borrow_mut().document = document;
-                            }
-                            rebuild(&list, &state, &active, &message);
-                            show_result(&message, outcome);
-                        }
-                    },
+                    move || profiles.act(client::delete_profile(id)),
                 );
             });
         }

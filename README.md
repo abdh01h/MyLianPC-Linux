@@ -38,17 +38,19 @@ Everything else the Windows application drives is implemented.
 ### Window
 
 The GTK4 window has a persistent sidebar (Dashboard, Lighting, LCD, Profiles, Cooling, Devices,
-Settings, About), a live service/profile footer and `Ctrl+1`…`Ctrl+8` page shortcuts. About is
+Settings, About), a live device/profile status card and `Ctrl+1`…`Ctrl+8` page shortcuts. About is
 the last entry and carries the version, licence and GitHub links. It opens at 1150×800, can be
-resized down to roughly 880 px wide, and reflows cards/actions to one column when narrow. It
-follows the system light/dark theme live. Cards and surfaces are square; buttons and inputs keep
-a small 4 px radius.
+resized down to roughly 770 px wide, and reflows card grids and side-by-side panels to one column
+when narrow. It follows the system light/dark theme live and ships its own symbolic icons, so it
+looks the same under Breeze, Adwaita or any other icon theme. Cards and surfaces are square;
+buttons and inputs keep a small 4 px radius. Every action reports its result in a toast at the
+bottom of the window.
 
-Every control has an immediate preview: the Lighting page renders the selected effect and LED
-strip, Cooling plots the curve with the current temperature marker, and the LCD page shows the real
-panel preview automatically and live-updates from unsaved form values (theme, colours, fonts,
-rotation and brightness) while you edit. Colour fields use the native GTK colour picker, with a
-hex entry and quick-colour shortcuts.
+Every control has an immediate preview: the Lighting page animates the selected effect on an LED
+strip with the same code that drives the hardware, Cooling plots the curve with the current
+temperature and duty, and the LCD page shows the real panel preview and live-updates from unsaved
+form values (theme, colours, fonts, rotation and brightness) while you edit. Colour fields use the
+native GTK colour picker, with a hex entry and quick-colour swatches.
 
 The visual system is documented in [docs/design-system.md](docs/design-system.md) and implemented
 in [style.css](crates/mylianpc-ui/src/style.css); the same tokens are available as JSON in

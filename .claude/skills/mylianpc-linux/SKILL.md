@@ -124,18 +124,20 @@ device nodes.
 - The combined ring+fans upload is acknowledged but sometimes ignored while the firmware switches
   animations. After a successful fan upload the adapter queues two extra sends, serviced by the
   fast loop 800 ms apart, so one Apply is enough and the IPC response is not held for seconds.
-- Lighting has one colour by default; `+ Add colour`, `Remove last` and `Use one colour` manage the
-  stops, and `Apply to every zone` is the first, primary action.
-- The window opens at 1150×800, is resizable down to ~880 px, and reflows previews/cards/actions to
-  one column when narrow. The UI does not set a client-side titlebar, so the desktop draws the
+- Lighting has one colour by default; `Add colour` / `Remove last` appear only for effects that
+  blend several colours, quick-colour swatches set the colour field used last, effects are toggle
+  segments, speed is hidden for non-animated effects, and `Apply to every zone` is the primary
+  action in the bottom action card.
+- The window opens at 1150×800, is resizable down to ~770 px, and reflows card grids and
+  two-column regions to one column when narrow. The UI does not set a client-side titlebar, so the desktop draws the
   frame: KWin's Global Theme window decoration on Plasma, the WM on X11, GTK's default titlebar on
   CSD-only compositors. Setting a `HeaderBar` would force Breeze-style GTK decorations and break
   that.
 - UI IPC is asynchronous: dashboard/footer/cooling refreshes, LCD draft previews and hardware
   apply actions run on worker threads and return to the GTK main context, so the window does not
   freeze while the service samples sensors or applies a profile. A window-level capture key
-  controller makes every focused GtkDropDown change with Up/Down (wrapping). The LED strip preview caches a
-  single representative frame instead of regenerating all 48 animation frames on every paint.
+  controller makes every focused GtkDropDown change with Up/Down (wrapping). The LED strip preview
+  generates the animation once per edit (`effect::generate`) and only plays it back while visible.
 - The window was redesigned with a token-based design system: sidebar navigation, system light/dark
   themes (live), `Ctrl+1`…`Ctrl+8` shortcuts, live LED-strip / fan-curve / LCD previews and native
   colour pickers. The sidebar order is Dashboard, Lighting, LCD, Profiles, Cooling, Devices,
@@ -145,16 +147,28 @@ device nodes.
   **Export all…** action that writes the whole `ProfileDocument` as pretty JSON. About is a
   standalone page with the application name, window/service versions, GPL-3.0-or-later licence
   summary and GitHub links.
-- The UI uses square surfaces (`border-radius: 0` on cards, rows, pills and previews) with a small
-  4 px radius reserved for buttons and inputs, and a darkened teal primary (`#00a884`, hover
-  `#00916f`) so buttons are not too bright. Breeze paints a closed dropdown's internal list item
-  with its bright blue `:selected` colour; `dropdown row/listitem { background: transparent }`
-  keeps the control flat. Popup hover/selected rows use `@text_primary` so they are white on dark
-  and dark on light. The window clears GTK's initial focus after mapping, and focus outlines use
-  the teal accent instead of Breeze blue. The project is licensed GPL-3.0-or-later, with the full
-  text in `LICENSE`.
+- UI redesign (2026-12-13): square surfaces (cards, rows, notices, toast, previews) with 4 px
+  controls and 3 px chips; app-owned 16 px symbolic icons (`icons.rs`, written to
+  `$XDG_RUNTIME_DIR/mylianpc-ui-icons` and added to the icon search path, because Breeze and
+  Adwaita disagree on names); every action result goes to a bottom-centre toast
+  (`ui_kit::toast`/`toast_result`); hardware writes run on worker threads with their buttons
+  disabled. Layout uses two custom widgets in `ui_kit.rs`: `WrapBox` (chips/buttons that wrap like
+  text) and `CardGrid` (equal columns from a minimum width; `adaptive_columns` is a two-column
+  `CardGrid`). Do not go back to GtkFlowBox for cards (it flows by natural width, so long text
+  collapses the grid) or to a horizontal GtkBox for responsive columns (its minimum is the sum of
+  both columns, so the window cannot shrink enough to stack them). Wrapped labels cap their
+  natural width (`max_width_chars(42)`) and are not selectable (a focused selectable label shows
+  its text selected). Breeze paints a closed dropdown's internal list item with its bright blue
+  `:selected` colour; `dropdown row/listitem { background: transparent }` keeps it flat. The
+  window clears GTK's initial focus after mapping, and focus outlines use the teal accent. The
+  project is licensed GPL-3.0-or-later, with the full text in `LICENSE`.
   Tokens live in `crates/mylianpc-ui/src/style.css` and `assets/design-tokens.json`; the spec is
   `docs/design-system.md`; shared component helpers are `crates/mylianpc-ui/src/ui_kit.rs`.
+- Headless UI screenshots: start `kwin_wayland --virtual --width 2400 --height 2400 --socket
+  mylianpc-shot`, then run the UI with `WAYLAND_DISPLAY=mylianpc-shot MYLIANPC_PAGE=<page>
+  MYLIANPC_WINDOW_SIZE=1150x800 MYLIANPC_SCREENSHOT=/path.png` (and a unique `MYLIANPC_APP_ID`
+  so it does not join a running instance). The window renders itself to PNG and quits. Broadway
+  does not work for this: its screen is capped at 1024×768 without a browser attached.
 
 ## Layout
 

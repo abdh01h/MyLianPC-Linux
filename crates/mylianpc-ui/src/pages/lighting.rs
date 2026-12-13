@@ -1,12 +1,13 @@
-//! Per-zone lighting editor with a live LED preview, native colour picker and
-//! an explicit colour count (one colour by default, add more when needed).
+//! Per-zone lighting editor with a live, animated LED preview, effect
+//! toggles, native colour pickers and an explicit colour count (one colour by
+//! default, add more when the effect can use them).
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use gtk4 as gtk;
 use gtk::prelude::*;
-use gtk::{Box as GtkBox, Button, DropDown, Label, Orientation, Scale, StringList};
+use gtk::{Box as GtkBox, Button, DropDown, Label, Orientation, Scale, StringList, ToggleButton};
 
 use mylianpc_core::color::RgbColor;
 use mylianpc_core::device::ZoneInfo;
@@ -14,24 +15,20 @@ use mylianpc_core::effect::{LightingEffect, ZoneLighting};
 use mylianpc_core::profile::LightingSettings;
 
 use crate::client;
-use crate::ui_kit::{
-    self, card, field, label, page, primary_button, secondary_button, ColorField, LedPreview,
-};
-use crate::widgets::{message_label, show_error, show_result};
+use crate::ui_kit::{self, format_effect, label, page, ColorField, LedPreview, Tone, WrapBox};
 
-fn effect_name(effect: LightingEffect) -> &'static str {
-    match effect {
-        LightingEffect::Off => "Off",
-        LightingEffect::Static => "Static",
-        LightingEffect::Breathing => "Breathing",
-        LightingEffect::Flash => "Flash",
-        LightingEffect::ColorCycle => "Colour cycle",
-        LightingEffect::Rainbow => "Rainbow",
-        LightingEffect::RainbowWave => "Rainbow wave",
-        LightingEffect::Wave => "Wave",
-        LightingEffect::Gradient => "Gradient",
-    }
-}
+const MAX_FIELDS: usize = 6;
+
+const QUICK_COLOURS: [(&str, &str); 8] = [
+    ("White", "#FFFFFF"),
+    ("Warm white", "#FFB06A"),
+    ("Red", "#FF2A3C"),
+    ("Orange", "#FF7A00"),
+    ("Green", "#2ECC71"),
+    ("Teal", "#00E0B0"),
+    ("Blue", "#2F6BFF"),
+    ("Violet", "#8A4CFF"),
+];
 
 fn effect_uses_colours(effect: LightingEffect) -> bool {
     !matches!(
@@ -52,6 +49,14 @@ fn effect_allows_multiple(effect: LightingEffect) -> bool {
     )
 }
 
+/// Speed only changes effects that move.
+fn effect_is_animated(effect: LightingEffect) -> bool {
+    !matches!(
+        effect,
+        LightingEffect::Off | LightingEffect::Static | LightingEffect::Gradient
+    )
+}
+
 /// Trailing repeated colours add nothing to a gradient or wave; trimming them
 /// stops the old always-six-fields UI from accumulating duplicates in profiles.
 fn effective_colour_count(colors: &[RgbColor]) -> usize {
@@ -65,777 +70,621 @@ fn effective_colour_count(colors: &[RgbColor]) -> usize {
 struct State {
     zones: Vec<ZoneInfo>,
     lighting: LightingSettings,
-    effects: Vec<LightingEffect>,
 }
 
-#[derive(Clone)]
 struct ColourControls {
     fields: Vec<ColorField>,
-    labels: Vec<Label>,
-    section: GtkBox,
+    rows: Vec<GtkBox>,
+    editor: GtkBox,
+    count_row: GtkBox,
     add: Button,
     remove: Button,
-    single: Button,
     count: Label,
-    visible: Rc<Cell<usize>>,
+    single_hint: Label,
+    no_colour_notice: GtkBox,
+    quick_hint: Label,
+    swatches: Vec<(Button, RgbColor)>,
+    visible: Cell<usize>,
+    active: Cell<usize>,
 }
 
 impl ColourControls {
     fn new() -> Self {
-        let fields: Vec<ColorField> = (0..6).map(|_| ColorField::new(RgbColor::WHITE)).collect();
-        let labels: Vec<Label> = (0..6)
-            .map(|index| label(&format!("Colour {}", index + 1), "field-label"))
+        let fields: Vec<ColorField> = (0..MAX_FIELDS)
+            .map(|_| ColorField::new(RgbColor::WHITE))
             .collect();
-        let section = GtkBox::new(Orientation::Vertical, 8);
-        section.append(&ui_kit::separator());
-        section.append(&label("Colours", "section-title"));
-        let colour_list = GtkBox::new(Orientation::Vertical, 6);
-        for (label, field) in labels.iter().zip(fields.iter()) {
-            let row = GtkBox::new(Orientation::Horizontal, 8);
-            label.set_width_chars(11);
-            row.append(label);
+        let editor = GtkBox::new(Orientation::Vertical, 14);
+        let list = GtkBox::new(Orientation::Vertical, 8);
+        let mut rows = Vec::new();
+        for (index, field) in fields.iter().enumerate() {
+            let row = GtkBox::new(Orientation::Horizontal, 10);
+            let name = label(&format!("Colour {}", index + 1), "field-label");
+            name.set_width_chars(9);
+            row.append(&name);
             row.append(&field.row());
-            colour_list.append(&row);
+            list.append(&row);
+            rows.push(row);
         }
-        section.append(&colour_list);
+        editor.append(&list);
 
-        section.append(&label("Quick colours", "field-hint"));
-        let palette_row = gtk::FlowBox::new();
-        palette_row.set_selection_mode(gtk::SelectionMode::None);
-        palette_row.set_column_spacing(4);
-        palette_row.set_row_spacing(2);
-        palette_row.set_max_children_per_line(8);
-        palette_row.set_valign(gtk::Align::Start);
-        for (name, hex) in [
-            ("White", "#FFFFFF"),
-            ("Warm", "#FFB06A"),
-            ("Red", "#FF4D5E"),
-            ("Green", "#2ECC71"),
-            ("Teal", "#00E0B0"),
-            ("Blue", "#3B82F6"),
-            ("Violet", "#8A6CFF"),
-            ("Off", "#000000"),
-        ] {
-            let button = Button::with_label(name);
-            button.add_css_class("btn");
-            button.add_css_class("btn-ghost");
-            let field = fields[0].clone();
-            let color = RgbColor::try_parse_hex(hex).unwrap_or(RgbColor::BLACK);
-            button.connect_clicked(move |_| field.set_color(color));
-            palette_row.insert(&button, -1);
+        let count_row = GtkBox::new(Orientation::Horizontal, 6);
+        let add = ui_kit::icon_label_button("mylianpc-add-symbolic", "Add colour", "btn-secondary");
+        let remove =
+            ui_kit::icon_label_button("mylianpc-remove-symbolic", "Remove last", "btn-ghost");
+        let count = label("", "field-hint");
+        count_row.append(&add);
+        count_row.append(&remove);
+        count_row.append(&ui_kit::spacer());
+        count_row.append(&count);
+        editor.append(&count_row);
+        let single_hint = ui_kit::wrapped(
+            "This effect uses one colour. Breathing, flash, colour cycle, wave and gradient can blend several.",
+            "field-hint",
+        );
+        editor.append(&single_hint);
+
+        let quick = GtkBox::new(Orientation::Vertical, 8);
+        quick.append(&ui_kit::separator());
+        let quick_hint = label("Quick colours", "field-label");
+        quick.append(&quick_hint);
+        let palette = WrapBox::new(6, 6);
+        let mut swatches = Vec::new();
+        let quick_colours = QUICK_COLOURS
+            .iter()
+            .map(|(name, hex)| (*name, RgbColor::try_parse_hex(hex).unwrap_or(RgbColor::WHITE)))
+            .chain([("Off (black)", RgbColor::BLACK)]);
+        for (name, color) in quick_colours {
+            let button = ui_kit::swatch_button(name, color);
+            palette.append(&button);
+            swatches.push((button, color));
         }
-        section.append(&palette_row);
+        quick.append(&palette);
+        editor.append(&quick);
 
-        let add_row = GtkBox::new(Orientation::Horizontal, 8);
-        let add = secondary_button("+ Add colour");
-        let remove = ui_kit::ghost_button("Remove last");
-        let single = ui_kit::ghost_button("Use one colour");
-        let count = label("1 colour", "field-hint");
-        add_row.append(&add);
-        add_row.append(&remove);
-        add_row.append(&single);
-        let spacer = GtkBox::new(Orientation::Horizontal, 0);
-        spacer.set_hexpand(true);
-        add_row.append(&spacer);
-        add_row.append(&count);
-        section.append(&add_row);
+        let no_colour_notice = ui_kit::notice(
+            "info",
+            "This effect generates its own colours, so there is nothing to pick.",
+        );
 
         let controls = Self {
             fields,
-            labels,
-            section,
+            rows,
+            editor,
+            count_row,
             add,
             remove,
-            single,
             count,
-            visible: Rc::new(Cell::new(1)),
+            single_hint,
+            no_colour_notice,
+            quick_hint,
+            swatches,
+            visible: Cell::new(1),
+            active: Cell::new(0),
         };
-        controls.set_count(1, 6);
+        controls.set_count(1, MAX_FIELDS);
         controls
     }
 
     fn set_count(&self, count: usize, max: usize) {
-        let count = count.clamp(1, max.max(1));
+        let count = count.clamp(1, max.clamp(1, MAX_FIELDS));
         self.visible.set(count);
-        for index in 0..self.fields.len() {
-            let visible = index < count;
-            self.labels[index].set_visible(visible);
-            self.fields[index].entry.set_visible(visible);
-            self.fields[index].button.set_visible(visible);
+        for (index, row) in self.rows.iter().enumerate() {
+            row.set_visible(index < count);
         }
+        if self.active.get() >= count {
+            self.set_active(count - 1);
+        }
+    }
+
+    fn set_active(&self, index: usize) {
+        self.active.set(index);
+        self.quick_hint.set_text(&if self.visible.get() > 1 {
+            format!("Quick colours · applied to colour {}", index + 1)
+        } else {
+            "Quick colours".to_string()
+        });
     }
 
     fn sync(&self, effect: LightingEffect, max_colors: usize) {
         let uses = effect_uses_colours(effect);
-        self.section.set_visible(uses);
+        let multiple = effect_allows_multiple(effect) && max_colors > 1;
+        self.editor.set_visible(uses);
+        self.no_colour_notice.set_visible(!uses);
+        self.count_row.set_visible(multiple);
+        self.single_hint.set_visible(uses && !multiple);
         let visible = self.visible.get();
-        self.add
-            .set_sensitive(uses && effect_allows_multiple(effect) && visible < max_colors);
-        self.remove.set_sensitive(uses && visible > 1);
-        self.single.set_sensitive(uses && visible > 1);
-        self.count.set_text(&format!(
-            "{visible} of {max_colors} colour{}",
-            if max_colors == 1 { "" } else { "s" }
+        self.add.set_sensitive(visible < max_colors.min(MAX_FIELDS));
+        self.remove.set_sensitive(visible > 1);
+        self.count
+            .set_text(&format!("{visible} of {} colours", max_colors.min(MAX_FIELDS)));
+        self.set_active(self.active.get().min(visible.saturating_sub(1)));
+    }
+}
+
+struct Lighting {
+    state: RefCell<State>,
+    zone: DropDown,
+    zone_hint: Label,
+    effects: WrapBox,
+    effect_buttons: RefCell<Vec<(LightingEffect, ToggleButton)>>,
+    effect: Cell<LightingEffect>,
+    colours: ColourControls,
+    brightness: Scale,
+    brightness_value: Label,
+    brightness_field: GtkBox,
+    speed: Scale,
+    speed_value: Label,
+    speed_field: GtkBox,
+    preview: LedPreview,
+    loading: Cell<bool>,
+    actions: Vec<Button>,
+}
+
+impl Lighting {
+    fn selected_zone(&self) -> Option<ZoneInfo> {
+        self.state
+            .borrow()
+            .zones
+            .get(self.zone.selected() as usize)
+            .cloned()
+    }
+
+    fn set_zone_names(&self) {
+        let names: Vec<String> = self
+            .state
+            .borrow()
+            .zones
+            .iter()
+            .map(|zone| format!("{} · {} LEDs", zone.name, zone.led_count))
+            .collect();
+        self.zone.set_model(Some(&StringList::new(
+            &names.iter().map(String::as_str).collect::<Vec<_>>(),
+        )));
+    }
+
+    fn read_controls(&self) -> ZoneLighting {
+        let effect = self.effect.get();
+        let count = if effect_allows_multiple(effect) {
+            self.colours.visible.get()
+        } else {
+            1
+        };
+        let mut selected: Vec<RgbColor> = self
+            .colours
+            .fields
+            .iter()
+            .take(count)
+            .filter_map(ColorField::color)
+            .collect();
+        if selected.is_empty() {
+            selected.push(RgbColor::WHITE);
+        }
+        while selected.len() > 1 && selected[selected.len() - 1] == selected[selected.len() - 2] {
+            selected.pop();
+        }
+        ZoneLighting {
+            effect,
+            colors: selected,
+            brightness: self.brightness.value().round() as i32,
+            speed: self.speed.value().round() as i32,
+        }
+    }
+
+    fn refresh_preview(&self) {
+        if self.loading.get() {
+            return;
+        }
+        let Some(zone) = self.selected_zone() else {
+            return;
+        };
+        self.preview
+            .update(self.read_controls(), zone.led_count, &zone.name);
+    }
+
+    /// Shows the controls that matter for the chosen effect.
+    fn sync_effect(&self) {
+        let Some(zone) = self.selected_zone() else {
+            return;
+        };
+        let effect = self.effect.get();
+        if !effect_allows_multiple(effect) {
+            self.colours.set_count(1, zone.max_colors);
+        }
+        self.colours.sync(effect, zone.max_colors);
+        self.brightness_field
+            .set_visible(effect != LightingEffect::Off);
+        self.speed_field
+            .set_visible(zone.has_speed && effect_is_animated(effect));
+    }
+
+    fn set_effects(self: &Rc<Self>, effects: &[LightingEffect], selected: LightingEffect) {
+        self.effects.remove_all();
+        let mut buttons = Vec::new();
+        let mut group: Option<ToggleButton> = None;
+        for effect in effects {
+            let button = ToggleButton::with_label(format_effect(*effect));
+            button.add_css_class("segment");
+            if let Some(first) = &group {
+                button.set_group(Some(first));
+            } else {
+                group = Some(button.clone());
+            }
+            self.effects.append(&button);
+            buttons.push((*effect, button));
+        }
+        let selected = if effects.contains(&selected) {
+            selected
+        } else {
+            effects.first().copied().unwrap_or(LightingEffect::Static)
+        };
+        self.effect.set(selected);
+        for (effect, button) in &buttons {
+            button.set_active(*effect == selected);
+            let this = Rc::clone(self);
+            let effect = *effect;
+            button.connect_toggled(move |button| {
+                if button.is_active() && this.effect.get() != effect {
+                    this.effect.set(effect);
+                    this.sync_effect();
+                    this.refresh_preview();
+                }
+            });
+        }
+        *self.effect_buttons.borrow_mut() = buttons;
+    }
+
+    fn load_zone(self: &Rc<Self>, index: usize) {
+        let Some((zone, requested)) = ({
+            let state = self.state.borrow();
+            state.zones.get(index).cloned().map(|zone| {
+                let requested = state
+                    .lighting
+                    .for_zone(&zone.id)
+                    .cloned()
+                    .unwrap_or_default();
+                (zone, requested)
+            })
+        }) else {
+            return;
+        };
+        self.loading.set(true);
+        self.set_effects(&zone.effects, requested.effect);
+
+        let mut count = effective_colour_count(&requested.colors);
+        if !effect_allows_multiple(requested.effect) {
+            count = 1;
+        }
+        self.colours
+            .set_count(count.min(zone.max_colors).max(1), zone.max_colors);
+        for (index, field) in self.colours.fields.iter().enumerate() {
+            let colour = requested
+                .colors
+                .get(index)
+                .copied()
+                .or_else(|| requested.colors.first().copied())
+                .unwrap_or(RgbColor::WHITE);
+            field.set_color(colour);
+        }
+        self.colours.set_active(0);
+        self.brightness
+            .set_value(requested.brightness.clamp(0, 100) as f64);
+        self.speed.set_value(requested.speed.clamp(0, 100) as f64);
+        self.brightness_value
+            .set_text(&format!("{}%", requested.brightness.clamp(0, 100)));
+        self.speed_value
+            .set_text(&format!("{}%", requested.speed.clamp(0, 100)));
+        self.zone_hint.set_text(&format!(
+            "{} LEDs · up to {} colour{}.{}",
+            zone.led_count,
+            zone.max_colors,
+            if zone.max_colors == 1 { "" } else { "s" },
+            zone.note
+                .as_deref()
+                .map(|note| format!(" {note}"))
+                .unwrap_or_default()
         ));
+        self.sync_effect();
+        self.loading.set(false);
+        self.refresh_preview();
+    }
+
+    fn set_busy(&self, busy: bool) {
+        for button in &self.actions {
+            button.set_sensitive(!busy);
+        }
+    }
+
+    /// Runs a hardware write on a worker thread and reports through a toast.
+    fn run(self: &Rc<Self>, start: &str, work: impl FnOnce() -> Result<String, String> + Send + 'static) {
+        self.set_busy(true);
+        ui_kit::toast(start, Tone::Info);
+        let this = Rc::clone(self);
+        client::run_async(work, move |result| {
+            this.set_busy(false);
+            if result.is_ok() {
+                // Keep the in-memory copy in step with what the service now holds.
+                if let Ok(lighting) = client::lighting() {
+                    this.state.borrow_mut().lighting = lighting;
+                }
+            }
+            ui_kit::toast_result(&result);
+        });
     }
 }
 
 pub fn build() -> gtk::Widget {
     let (scroller, content) = page(
         "Lighting",
-        "Choose a zone, an effect and colours. Changes reach the hardware immediately.",
+        "Pick a zone, an effect and colours. The preview animates with the same code that drives the LEDs.",
     );
 
     let (zones, lighting) = match (client::zones(), client::lighting()) {
         (Ok(zones), Ok(lighting)) => (zones, lighting),
         (Err(error), _) | (_, Err(error)) => {
-            content.append(&error_card(&error));
+            content.append(&ui_kit::unavailable("Lighting is unavailable", &error));
             return scroller.upcast();
         }
     };
     if zones.is_empty() {
-        content.append(&error_card(
+        content.append(&ui_kit::unavailable(
+            "No lighting zones",
             "No lighting zones are advertised by the connected adapters.",
         ));
         return scroller.upcast();
     }
 
-    let state = Rc::new(RefCell::new(State {
-        effects: zones.first().map(|zone| zone.effects.clone()).unwrap_or_default(),
-        zones,
-        lighting,
-    }));
+    // ------------------------------------------------------------ preview
+    let (preview, preview_box) = LedPreview::new();
+    let (preview_card, preview_body, _) = ui_kit::card_with_header("Preview", None);
+    preview_body.append(&preview_box);
+    content.append(&preview_card);
 
-    let zone_dropdown = DropDown::from_strings(&[] as &[&str]);
-    zone_dropdown.set_hexpand(true);
-    let effect_dropdown = DropDown::from_strings(&[] as &[&str]);
-    effect_dropdown.set_hexpand(true);
-    let colours = ColourControls::new();
+    // --------------------------------------------------- zone and effect
+    let (zone_card, zone_body, _) = ui_kit::card_with_header("Zone and effect", None);
+    let zone = DropDown::from_strings(&[] as &[&str]);
+    zone.set_hexpand(true);
+    let zone_hint = ui_kit::wrapped("", "field-hint");
+    let zone_field = ui_kit::field("Zone", &zone);
+    zone_field.append(&zone_hint);
+    zone_body.append(&zone_field);
+
+    let effects = WrapBox::new(6, 6);
+    zone_body.append(&ui_kit::field("Effect", &effects));
+
     let brightness = Scale::with_range(Orientation::Horizontal, 0.0, 100.0, 1.0);
+    let brightness_value = label("100%", "");
+    let brightness_field = ui_kit::slider_field("Brightness", &brightness, &brightness_value);
     let speed = Scale::with_range(Orientation::Horizontal, 0.0, 100.0, 1.0);
-    brightness.set_hexpand(true);
-    speed.set_hexpand(true);
-    brightness.set_value(100.0);
-    speed.set_value(50.0);
-    let brightness_value = label("100%", "value");
-    let speed_value = label("50%", "value");
-    let note = ui_kit::wrapped("", "field-hint");
-    let message = message_label();
-    let (preview, preview_area) = LedPreview::new();
-    let (preview_card, preview_body) = card(Some("Preview"));
-    preview_card.set_valign(gtk::Align::Start);
+    let speed_value = label("50%", "");
+    let speed_field = ui_kit::slider_field("Speed", &speed, &speed_value);
+    zone_body.append(&brightness_field);
+    zone_body.append(&speed_field);
 
-    {
-        let state = state.borrow();
-        let names: Vec<String> = state
-            .zones
-            .iter()
-            .map(|zone| format!("{} · {} LEDs", zone.name, zone.led_count))
-            .collect();
-        zone_dropdown.set_model(Some(&StringList::new(
-            &names.iter().map(String::as_str).collect::<Vec<_>>(),
-        )));
-        zone_dropdown.set_selected(0);
-    }
+    // ------------------------------------------------------------ colours
+    let colours = ColourControls::new();
+    let (colour_card, colour_body, _) = ui_kit::card_with_header("Colours", None);
+    colour_body.append(&colours.editor);
+    colour_body.append(&colours.no_colour_notice);
 
-    let (settings_card, settings_body) = card(Some("Zone settings"));
-    let basics = GtkBox::new(Orientation::Horizontal, 10);
-    let zone_field = field("Zone", &zone_dropdown);
-    zone_field.set_hexpand(true);
-    let effect_field = field("Effect", &effect_dropdown);
-    effect_field.set_hexpand(true);
-    basics.append(&zone_field);
-    basics.append(&effect_field);
-    settings_body.append(&basics);
-    settings_body.append(&colours.section);
-
-    settings_body.append(&ui_kit::separator());
-    let brightness_row = GtkBox::new(Orientation::Vertical, 3);
-    let brightness_head = GtkBox::new(Orientation::Horizontal, 8);
-    brightness_head.append(&label("Brightness", "field-label"));
-    let spacer = GtkBox::new(Orientation::Horizontal, 0);
-    spacer.set_hexpand(true);
-    brightness_head.append(&spacer);
-    brightness_head.append(&brightness_value);
-    brightness_row.append(&brightness_head);
-    brightness_row.append(&brightness);
-    settings_body.append(&brightness_row);
-    let speed_row = GtkBox::new(Orientation::Vertical, 3);
-    let speed_head = GtkBox::new(Orientation::Horizontal, 8);
-    speed_head.append(&label("Speed", "field-label"));
-    let spacer = GtkBox::new(Orientation::Horizontal, 0);
-    spacer.set_hexpand(true);
-    speed_head.append(&spacer);
-    speed_head.append(&speed_value);
-    speed_row.append(&speed_head);
-    speed_row.append(&speed);
-    settings_body.append(&speed_row);
-    settings_body.append(&note);
-
-    preview_body.append(&preview_area);
-    preview_body.append(&ui_kit::separator());
-    preview_body.append(&message);
-    let actions = ui_kit::toolbar();
-    let all = primary_button("Apply to every zone");
-    let apply = secondary_button("Apply to this zone");
-    let off = secondary_button("Turn this zone off");
-    let reset = ui_kit::danger_button("Turn every zone off");
-    let reload = ui_kit::ghost_button("Reload");
-    actions.insert(&apply, -1);
-    actions.insert(&all, -1);
-    actions.insert(&off, -1);
-    actions.insert(&reload, -1);
-    actions.insert(&reset, -1);
-    preview_body.append(&actions);
-    preview_body.append(&ui_kit::wrapped(
-        "Animations are drawn by the device itself where it supports them; \
-         rainbow, rainbow wave and wave on the ARGB headers are streamed per LED.",
-        "field-hint",
-    ));
-
-    let columns = ui_kit::adaptive_columns(860);
-    columns.append(&settings_card);
-    columns.append(&preview_card);
+    let columns = ui_kit::adaptive_columns(780);
+    zone_card.set_hexpand(true);
+    colour_card.set_hexpand(true);
+    zone_card.set_valign(gtk::Align::Start);
+    colour_card.set_valign(gtk::Align::Start);
+    columns.append(&zone_card);
+    columns.append(&colour_card);
     content.append(&columns);
 
-    load_zone(
-        &state,
-        0,
-        &effect_dropdown,
-        &colours,
-        &brightness,
-        &speed,
-        &brightness_value,
-        &speed_value,
-        &note,
-    );
-    refresh_preview(
-        &state,
-        &zone_dropdown,
-        &effect_dropdown,
-        &colours,
-        &brightness,
-        &speed,
-        &preview,
-    );
+    // ------------------------------------------------------------ actions
+    let action_card = GtkBox::new(Orientation::Horizontal, 12);
+    action_card.add_css_class("card");
+    let left = ui_kit::toolbar();
+    let reload = ui_kit::icon_label_button("mylianpc-refresh-symbolic", "Reload", "btn-ghost");
+    reload.set_tooltip_text(Some("Discard unsaved edits and load what the service holds"));
+    let reset = ui_kit::icon_label_button("mylianpc-power-symbolic", "All zones off", "btn-danger");
+    left.append(&reload);
+    left.append(&reset);
+    let right = ui_kit::action_bar();
+    right.set_hexpand(true);
+    let off = ui_kit::secondary_button("Turn zone off");
+    let apply = ui_kit::secondary_button("Apply to zone");
+    let all = ui_kit::primary_button("Apply to every zone");
+    right.append(&off);
+    right.append(&apply);
+    right.append(&all);
+    action_card.append(&left);
+    action_card.append(&right);
+    content.append(&action_card);
 
+    let page_state = Rc::new(Lighting {
+        state: RefCell::new(State { zones, lighting }),
+        zone,
+        zone_hint,
+        effects,
+        effect_buttons: RefCell::new(Vec::new()),
+        effect: Cell::new(LightingEffect::Static),
+        colours,
+        brightness,
+        brightness_value,
+        brightness_field,
+        speed,
+        speed_value,
+        speed_field,
+        preview,
+        loading: Cell::new(false),
+        actions: vec![off.clone(), apply.clone(), all.clone(), reset.clone(), reload.clone()],
+    });
+    page_state.set_zone_names();
+    page_state.zone.set_selected(0);
+    page_state.load_zone(0);
+
+    // --------------------------------------------------------------- wiring
     {
-        let state = Rc::clone(&state);
-        let effect_dropdown = effect_dropdown.clone();
-        let colours = colours.clone();
-        let brightness = brightness.clone();
-        let speed = speed.clone();
-        let brightness_value = brightness_value.clone();
-        let speed_value = speed_value.clone();
-        let note = note.clone();
-        let preview = preview.clone();
-        zone_dropdown.connect_selected_notify(move |dropdown| {
-            let index = dropdown.selected() as usize;
-            load_zone(
-                &state,
-                index,
-                &effect_dropdown,
-                &colours,
-                &brightness,
-                &speed,
-                &brightness_value,
-                &speed_value,
-                &note,
-            );
-            refresh_preview(
-                &state,
-                dropdown,
-                &effect_dropdown,
-                &colours,
-                &brightness,
-                &speed,
-                &preview,
-            );
+        let this = Rc::clone(&page_state);
+        page_state
+            .zone
+            .connect_selected_notify(move |dropdown| this.load_zone(dropdown.selected() as usize));
+    }
+    {
+        let this = Rc::clone(&page_state);
+        page_state.colours.add.connect_clicked(move |_| {
+            let Some(zone) = this.selected_zone() else {
+                return;
+            };
+            let visible = this.colours.visible.get();
+            if visible >= zone.max_colors.min(MAX_FIELDS) {
+                return;
+            }
+            if let Some(previous) = this.colours.fields[visible - 1].color() {
+                this.colours.fields[visible].set_color(previous);
+            }
+            this.colours.set_count(visible + 1, zone.max_colors);
+            this.colours.set_active(visible);
+            this.colours.sync(this.effect.get(), zone.max_colors);
+            this.refresh_preview();
         });
     }
     {
-        let state = Rc::clone(&state);
-        let zone_dropdown = zone_dropdown.clone();
-        let colours = colours.clone();
-        let brightness = brightness.clone();
-        let speed = speed.clone();
-        let preview = preview.clone();
-        effect_dropdown.connect_selected_notify(move |effect| {
-            let Some(zone) = selected_zone(&state, &zone_dropdown) else {
+        let this = Rc::clone(&page_state);
+        page_state.colours.remove.connect_clicked(move |_| {
+            let Some(zone) = this.selected_zone() else {
                 return;
             };
-            let effect_value = selected_effect(&state, effect);
-            if !effect_allows_multiple(effect_value) {
-                colours.set_count(1, zone.max_colors);
-                if let Some(first) = colours.fields[0].color() {
-                    colours.fields[0].set_color(first);
-                }
-            }
-            colours.sync(effect_value, zone.max_colors);
-            refresh_preview(
-                &state,
-                &zone_dropdown,
-                effect,
-                &colours,
-                &brightness,
-                &speed,
-                &preview,
-            );
-        });
-    }
-    {
-        let state = Rc::clone(&state);
-        let zone_dropdown = zone_dropdown.clone();
-        let effect_dropdown = effect_dropdown.clone();
-        let colours_for_add = colours.clone();
-        let brightness = brightness.clone();
-        let speed = speed.clone();
-        let preview = preview.clone();
-        colours.add.connect_clicked(move |_| {
-            let Some(zone) = selected_zone(&state, &zone_dropdown) else {
-                return;
-            };
-            let visible = colours_for_add.visible.get();
-            if visible >= zone.max_colors {
-                return;
-            }
-            if let Some(previous) = colours_for_add.fields[visible - 1].color() {
-                colours_for_add.fields[visible].set_color(previous);
-            }
-            colours_for_add.set_count(visible + 1, zone.max_colors);
-            let effect = selected_effect(&state, &effect_dropdown);
-            colours_for_add.sync(effect, zone.max_colors);
-            refresh_preview(
-                &state,
-                &zone_dropdown,
-                &effect_dropdown,
-                &colours_for_add,
-                &brightness,
-                &speed,
-                &preview,
-            );
-        });
-    }
-    {
-        let state = Rc::clone(&state);
-        let zone_dropdown = zone_dropdown.clone();
-        let effect_dropdown = effect_dropdown.clone();
-        let colours_for_remove = colours.clone();
-        let brightness = brightness.clone();
-        let speed = speed.clone();
-        let preview = preview.clone();
-        colours.remove.connect_clicked(move |_| {
-            let Some(zone) = selected_zone(&state, &zone_dropdown) else {
-                return;
-            };
-            let visible = colours_for_remove.visible.get();
+            let visible = this.colours.visible.get();
             if visible <= 1 {
                 return;
             }
-            colours_for_remove.set_count(visible - 1, zone.max_colors);
-            let effect = selected_effect(&state, &effect_dropdown);
-            colours_for_remove.sync(effect, zone.max_colors);
-            refresh_preview(
-                &state,
-                &zone_dropdown,
-                &effect_dropdown,
-                &colours_for_remove,
-                &brightness,
-                &speed,
-                &preview,
-            );
+            this.colours.set_count(visible - 1, zone.max_colors);
+            this.colours.sync(this.effect.get(), zone.max_colors);
+            this.refresh_preview();
         });
     }
-    {
-        let state = Rc::clone(&state);
-        let zone_dropdown = zone_dropdown.clone();
-        let effect_dropdown = effect_dropdown.clone();
-        let colours_for_single = colours.clone();
-        let brightness = brightness.clone();
-        let speed = speed.clone();
-        let preview = preview.clone();
-        colours.single.connect_clicked(move |_| {
-            let Some(zone) = selected_zone(&state, &zone_dropdown) else {
-                return;
-            };
-            colours_for_single.set_count(1, zone.max_colors);
-            let effect = selected_effect(&state, &effect_dropdown);
-            colours_for_single.sync(effect, zone.max_colors);
-            refresh_preview(
-                &state,
-                &zone_dropdown,
-                &effect_dropdown,
-                &colours_for_single,
-                &brightness,
-                &speed,
-                &preview,
-            );
-        });
+    for (index, field) in page_state.colours.fields.iter().enumerate() {
+        let this = Rc::clone(&page_state);
+        field.entry.connect_changed(move |_| this.refresh_preview());
+        let focus = gtk::EventControllerFocus::new();
+        let this = Rc::clone(&page_state);
+        focus.connect_enter(move |_| this.colours.set_active(index));
+        field.entry.add_controller(focus);
+        let this = Rc::clone(&page_state);
+        field
+            .button
+            .connect_clicked(move |_| this.colours.set_active(index));
     }
-    for field in &colours.fields {
-        let state = Rc::clone(&state);
-        let zone_dropdown = zone_dropdown.clone();
-        let effect_dropdown = effect_dropdown.clone();
-        let colours = colours.clone();
-        let brightness = brightness.clone();
-        let speed = speed.clone();
-        let preview = preview.clone();
-        field.entry.connect_changed(move |_| {
-            refresh_preview(
-                &state,
-                &zone_dropdown,
-                &effect_dropdown,
-                &colours,
-                &brightness,
-                &speed,
-                &preview,
-            );
-        });
-    }
-    {
-        let value = brightness_value.clone();
-        let state = Rc::clone(&state);
-        let zone_dropdown = zone_dropdown.clone();
-        let effect_dropdown = effect_dropdown.clone();
-        let colours = colours.clone();
-        let speed = speed.clone();
-        let preview = preview.clone();
-        let brightness_scale = brightness.clone();
-        brightness.connect_value_changed(move |scale| {
-            value.set_text(&format!("{:.0}%", scale.value()));
-            refresh_preview(
-                &state,
-                &zone_dropdown,
-                &effect_dropdown,
-                &colours,
-                &brightness_scale,
-                &speed,
-                &preview,
-            );
-        });
-    }
-    {
-        let value = speed_value.clone();
-        let state = Rc::clone(&state);
-        let zone_dropdown = zone_dropdown.clone();
-        let effect_dropdown = effect_dropdown.clone();
-        let colours = colours.clone();
-        let brightness = brightness.clone();
-        let speed_scale = speed.clone();
-        let preview = preview.clone();
-        speed.connect_value_changed(move |scale| {
-            value.set_text(&format!("{:.0}%", scale.value()));
-            refresh_preview(
-                &state,
-                &zone_dropdown,
-                &effect_dropdown,
-                &colours,
-                &brightness,
-                &speed_scale,
-                &preview,
-            );
-        });
-    }
-    {
-        let state = Rc::clone(&state);
-        let zone_dropdown = zone_dropdown.clone();
-        let effect_dropdown = effect_dropdown.clone();
-        let colours = colours.clone();
-        let brightness = brightness.clone();
-        let speed = speed.clone();
-        let message = message.clone();
-        apply.connect_clicked(move |_| {
-            let Some(zone) = selected_zone(&state, &zone_dropdown) else {
-                show_error(&message, "Choose a zone first.");
-                return;
-            };
-            let lighting =
-                read_controls(&state, &effect_dropdown, &colours, &brightness, &speed);
-            let zone_id = zone.id.clone();
-            message.set_text("Applying…");
-            let message = message.clone();
-            client::run_async(
-                move || client::apply_zone(&zone_id, lighting),
-                move |result| show_result(&message, result),
-            );
-        });
-    }
-    {
-        let state = Rc::clone(&state);
-        let zone_dropdown = zone_dropdown.clone();
-        let effect_dropdown = effect_dropdown.clone();
-        let colours = colours.clone();
-        let brightness = brightness.clone();
-        let speed = speed.clone();
-        let message = message.clone();
-        all.connect_clicked(move |_| {
-            if selected_zone(&state, &zone_dropdown).is_none() {
-                show_error(&message, "Choose a zone first.");
-                return;
+    // Quick colours set the colour field that was used last.
+    for (button, color) in &page_state.colours.swatches {
+        let this = Rc::clone(&page_state);
+        let color = *color;
+        button.connect_clicked(move |_| {
+            let index = this.colours.active.get();
+            if let Some(field) = this.colours.fields.get(index) {
+                field.set_color(color);
             }
-            let lighting =
-                read_controls(&state, &effect_dropdown, &colours, &brightness, &speed);
-            message.set_text("Applying to every zone…");
-            let message = message.clone();
-            client::run_async(
-                move || {
-                    client::apply_all(LightingSettings {
-                        sync_all: Some(lighting),
-                        zones: Default::default(),
-                    })
-                },
-                move |result| show_result(&message, result),
-            );
         });
     }
     {
-        let state = Rc::clone(&state);
-        let zone_dropdown = zone_dropdown.clone();
-        let speed = speed.clone();
-        let message = message.clone();
+        let this = Rc::clone(&page_state);
+        page_state.brightness.connect_value_changed(move |scale| {
+            this.brightness_value
+                .set_text(&format!("{:.0}%", scale.value()));
+            this.refresh_preview();
+        });
+    }
+    {
+        let this = Rc::clone(&page_state);
+        page_state.speed.connect_value_changed(move |scale| {
+            this.speed_value.set_text(&format!("{:.0}%", scale.value()));
+            this.refresh_preview();
+        });
+    }
+    {
+        let this = Rc::clone(&page_state);
+        apply.connect_clicked(move |_| {
+            let Some(zone) = this.selected_zone() else {
+                ui_kit::toast("Choose a zone first.", Tone::Error);
+                return;
+            };
+            let lighting = this.read_controls();
+            let zone_id = zone.id.clone();
+            this.run(&format!("Applying to {}…", zone.name), move || {
+                client::apply_zone(&zone_id, lighting)
+            });
+        });
+    }
+    {
+        let this = Rc::clone(&page_state);
+        all.connect_clicked(move |_| {
+            let lighting = this.read_controls();
+            this.run("Applying to every zone…", move || {
+                client::apply_all(LightingSettings {
+                    sync_all: Some(lighting),
+                    zones: Default::default(),
+                })
+            });
+        });
+    }
+    {
+        let this = Rc::clone(&page_state);
         off.connect_clicked(move |_| {
-            let Some(zone) = selected_zone(&state, &zone_dropdown) else {
-                show_error(&message, "Choose a zone first.");
+            let Some(zone) = this.selected_zone() else {
+                ui_kit::toast("Choose a zone first.", Tone::Error);
                 return;
             };
             let lighting = ZoneLighting {
                 effect: LightingEffect::Off,
                 colors: vec![RgbColor::BLACK],
                 brightness: 0,
-                speed: speed.value().round() as i32,
+                speed: this.speed.value().round() as i32,
             };
             let zone_id = zone.id.clone();
-            let message = message.clone();
-            message.set_text("Turning the zone off…");
-            client::run_async(
-                move || client::apply_zone(&zone_id, lighting),
-                move |result| show_result(&message, result),
-            );
+            this.run(&format!("Turning {} off…", zone.name), move || {
+                client::apply_zone(&zone_id, lighting)
+            });
         });
     }
     {
-        let message = message.clone();
+        let this = Rc::clone(&page_state);
         reset.connect_clicked(move |_| {
+            let this = Rc::clone(&this);
             ui_kit::confirm(
                 "Turn every lighting zone off?",
                 "This applies Off to the motherboard headers, both memory modules and the pump ring.",
                 "Turn off",
                 true,
-                {
-                    let message = message.clone();
-                    move || {
-                        message.set_text("Turning every zone off…");
-                        let message = message.clone();
-                        client::run_async(client::reset_lighting, move |result| {
-                            show_result(&message, result)
-                        });
+                move || this.run("Turning every zone off…", client::reset_lighting),
+            );
+        });
+    }
+    {
+        let this = Rc::clone(&page_state);
+        reload.connect_clicked(move |_| {
+            let this = Rc::clone(&this);
+            this.set_busy(true);
+            client::run_async(
+                || (client::zones(), client::lighting()),
+                move |result| {
+                    this.set_busy(false);
+                    match result {
+                        (Ok(zones), Ok(lighting)) => {
+                            let selected = this.zone.selected() as usize;
+                            let count = zones.len();
+                            {
+                                let mut state = this.state.borrow_mut();
+                                state.zones = zones;
+                                state.lighting = lighting;
+                            }
+                            this.set_zone_names();
+                            let selected = selected.min(count.saturating_sub(1));
+                            this.zone.set_selected(selected as u32);
+                            this.load_zone(selected);
+                            ui_kit::toast("Lighting reloaded from the service.", Tone::Success);
+                        }
+                        (Err(error), _) | (_, Err(error)) => ui_kit::toast(&error, Tone::Error),
                     }
                 },
             );
         });
     }
-    {
-        let state = Rc::clone(&state);
-        let zone_dropdown = zone_dropdown.clone();
-        let effect_dropdown = effect_dropdown.clone();
-        let colours = colours.clone();
-        let brightness = brightness.clone();
-        let speed = speed.clone();
-        let brightness_value = brightness_value.clone();
-        let speed_value = speed_value.clone();
-        let note = note.clone();
-        let preview = preview.clone();
-        let message = message.clone();
-        reload.connect_clicked(move |_| match (client::zones(), client::lighting()) {
-            (Ok(zones), Ok(lighting)) => {
-                let selected = zone_dropdown.selected() as usize;
-                {
-                    let mut state = state.borrow_mut();
-                    state.zones = zones;
-                    state.lighting = lighting;
-                    let names: Vec<String> = state
-                        .zones
-                        .iter()
-                        .map(|zone| format!("{} · {} LEDs", zone.name, zone.led_count))
-                        .collect();
-                    zone_dropdown.set_model(Some(&StringList::new(
-                        &names.iter().map(String::as_str).collect::<Vec<_>>(),
-                    )));
-                    zone_dropdown.set_selected(selected.min(names.len().saturating_sub(1)) as u32);
-                }
-                load_zone(
-                    &state,
-                    selected,
-                    &effect_dropdown,
-                    &colours,
-                    &brightness,
-                    &speed,
-                    &brightness_value,
-                    &speed_value,
-                    &note,
-                );
-                refresh_preview(
-                    &state,
-                    &zone_dropdown,
-                    &effect_dropdown,
-                    &colours,
-                    &brightness,
-                    &speed,
-                    &preview,
-                );
-                show_result(&message, Ok("Lighting reloaded.".to_string()));
-            }
-            (Err(error), _) | (_, Err(error)) => show_error(&message, error),
-        });
-    }
 
     scroller.upcast()
-}
-
-fn error_card(message: &str) -> GtkBox {
-    let card = GtkBox::new(Orientation::Vertical, 4);
-    card.add_css_class("card-error");
-    card.append(&label("Cannot edit lighting", "notice-title"));
-    card.append(&ui_kit::wrapped(message, "value-muted"));
-    card
-}
-
-fn set_effects(dropdown: &DropDown, effects: &[LightingEffect]) {
-    let names: Vec<&str> = effects.iter().map(|effect| effect_name(*effect)).collect();
-    dropdown.set_model(Some(&StringList::new(&names)));
-    dropdown.set_selected(0);
-}
-
-fn selected_effect(state: &Rc<RefCell<State>>, dropdown: &DropDown) -> LightingEffect {
-    let state = state.borrow();
-    state
-        .effects
-        .get(dropdown.selected() as usize)
-        .copied()
-        .unwrap_or(LightingEffect::Static)
-}
-
-fn selected_zone(state: &Rc<RefCell<State>>, dropdown: &DropDown) -> Option<ZoneInfo> {
-    let state = state.borrow();
-    state.zones.get(dropdown.selected() as usize).cloned()
-}
-
-#[allow(clippy::too_many_arguments)]
-fn load_zone(
-    state: &Rc<RefCell<State>>,
-    index: usize,
-    effect_dropdown: &DropDown,
-    colours: &ColourControls,
-    brightness: &Scale,
-    speed: &Scale,
-    brightness_value: &Label,
-    speed_value: &Label,
-    note: &Label,
-) {
-    let Some((zone, requested)) = ({
-        let state = state.borrow();
-        state.zones.get(index).cloned().map(|zone| {
-            let requested = state
-                .lighting
-                .for_zone(&zone.id)
-                .cloned()
-                .unwrap_or_default();
-            (zone, requested)
-        })
-    }) else {
-        return;
-    };
-    {
-        let mut state = state.borrow_mut();
-        state.effects = zone.effects.clone();
-    }
-    set_effects(effect_dropdown, &zone.effects);
-    if let Some(position) = zone
-        .effects
-        .iter()
-        .position(|effect| *effect == requested.effect)
-    {
-        effect_dropdown.set_selected(position as u32);
-    }
-
-    let mut count = effective_colour_count(&requested.colors);
-    if !effect_allows_multiple(requested.effect) {
-        count = 1;
-    }
-    count = count.min(zone.max_colors).max(1);
-    colours.set_count(count, zone.max_colors);
-    colours.sync(requested.effect, zone.max_colors);
-    for index in 0..colours.fields.len() {
-        let colour = requested
-            .colors
-            .get(index)
-            .copied()
-            .or_else(|| requested.colors.first().copied())
-            .unwrap_or(RgbColor::WHITE);
-        colours.fields[index].set_color(colour);
-    }
-    brightness.set_value(requested.brightness.clamp(0, 100) as f64);
-    speed.set_value(requested.speed.clamp(0, 100) as f64);
-    brightness_value.set_text(&format!("{}%", requested.brightness.clamp(0, 100)));
-    speed_value.set_text(&format!("{}%", requested.speed.clamp(0, 100)));
-    note.set_text(&format!(
-        "{} LEDs · up to {} colours.{}",
-        zone.led_count,
-        zone.max_colors,
-        zone.note
-            .as_deref()
-            .map(|note| format!(" {note}"))
-            .unwrap_or_default()
-    ));
-}
-
-#[allow(clippy::too_many_arguments)]
-fn read_controls(
-    state: &Rc<RefCell<State>>,
-    effect_dropdown: &DropDown,
-    colours: &ColourControls,
-    brightness: &Scale,
-    speed: &Scale,
-) -> ZoneLighting {
-    let effect = selected_effect(state, effect_dropdown);
-    let count = if effect_allows_multiple(effect) {
-        colours.visible.get()
-    } else {
-        1
-    };
-    let mut selected: Vec<RgbColor> = colours
-        .fields
-        .iter()
-        .take(count)
-        .filter_map(ColorField::color)
-        .collect();
-    if selected.is_empty() {
-        selected.push(RgbColor::WHITE);
-    }
-    while selected.len() > 1 && selected[selected.len() - 1] == selected[selected.len() - 2] {
-        selected.pop();
-    }
-    ZoneLighting {
-        effect,
-        colors: selected,
-        brightness: brightness.value().round() as i32,
-        speed: speed.value().round() as i32,
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn refresh_preview(
-    state: &Rc<RefCell<State>>,
-    zone_dropdown: &DropDown,
-    effect_dropdown: &DropDown,
-    colours: &ColourControls,
-    brightness: &Scale,
-    speed: &Scale,
-    preview: &LedPreview,
-) {
-    let Some(zone) = selected_zone(state, zone_dropdown) else {
-        return;
-    };
-    let lighting = read_controls(state, effect_dropdown, colours, brightness, speed);
-    preview.update(lighting, zone.led_count);
 }
